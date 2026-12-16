@@ -441,14 +441,21 @@ export function handler({ env = process.env, exec, chat, modfeedTimeoutMs, state
         if (!thread || !text) return bad(400, "reply needs JSON {thread, text} with non-empty strings");
         const snapshots = foldThreads(await readEvents(file)), t = snapshots.find((x) => x.thread === thread && !x.retired);
         if (!t) return bad(404, "unknown or retired thread: " + thread);
-        if (t.terminal && !t.blocked_kind) withStatus([t], await liveTerminals([t], env, runExec));
-        // To the live terminal first, then into the log. `sent` names the terminal the text reached (null: none), on a failed
-        // log write too: the page then must not offer a resend, which would give the agent the same message twice.
-        let sent = null;
-        if (t.terminal && /^(LIVE|BLOCKED)/.test(t.status)) {
+        // To the worker's terminal first when it is live (a BLOCKED thread too: its worker may have exited while it waited),
+        // then into the log. A terminal that is gone, found by the liveness check or by a send that says not_found, is no
+        // failure: the answer still goes into the log, which is what unblocks the thread. `sent` names the terminal the text
+        // reached (null: no live worker got it), on a failed log write too: the page then must not offer a resend, which would
+        // give the agent the same message twice.
+        let sent = null, live = false;
+        if (t.terminal) {
+          // liveCandidates leaves BLOCKED threads out of the runtime query, so ask for this one terminal as if it were not.
+          const ids = await liveTerminals([{ ...t, blocked_kind: null }], env, runExec);
+          live = (Array.isArray(ids) ? new Set(ids) : ids).has(t.terminal);
+        }
+        if (live) {
           const r = await sendRaw(t.terminal, text, t.runtime ?? runtimeOf(t.terminal));
-          if (!r.ok) return json({ ok: false, step: "send", ...(r.kind ? { kind: r.kind } : {}), error: r.note }, sendCode(r.kind));
-          sent = t.terminal;
+          if (r.ok) sent = t.terminal;
+          else if (r.kind !== "not_found") return json({ ok: false, step: "send", ...(r.kind ? { kind: r.kind } : {}), error: r.note }, sendCode(r.kind));
         }
         // The writer is the human in the browser, not the terminal serve was started from: a lead that runs serve still gets its copy.
         const human = { ...env, FEED_TERMINAL: "", HC_TERMINAL_ID: "", REX_BLOCK: "" };

@@ -1,7 +1,7 @@
 import { test, expect, afterEach } from "bun:test";
 import { mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { run, readEvents } from "../cli/feed.js";
 import { serve } from "../cli/serve.js";
 import { enqueueNotification, flushNotifyQueue, holds, recordRawSend, wasRawSent, formatMergedNotification, queuePath, pidPath, serveAlive, feedThreads } from "../cli/notify-queue.js";
@@ -413,4 +413,57 @@ test("raw-send receipts match the terminal and the text, expire, and never hold 
   recordRawSend(file, "w1", "again", t0);
   expect(readFileSync(p, "utf8").length).toBeLessThan(200);
   expect(wasRawSent(file, "w1", "again", t0)).toBe(true);
+});
+
+// A Lead that exited or was replaced (`loomr lead --force`) after a notice was queued for it: the flush takes the
+// repo's Lead that is live now. Its marker is what `loomr lead` writes.
+const markLead = (file, terminal, msAgo = 0, repo = "app") => {
+  mkdirSync(join(dirname(file), "orchestrators"), { recursive: true });
+  writeFileSync(join(dirname(file), "orchestrators", terminal), JSON.stringify({ terminal, repo, agent: "claude", ts: new Date(Date.now() - msAgo).toISOString() }) + "\n");
+};
+
+test("flushNotifyQueue: a batch queued for t1 goes to the new live Lead t2 once t1 exited, held while t2 works", async () => {
+  const { file, hc, evidence } = await setup(["A", "B"]);
+  markServe(file);
+  await evidence("A", "a1"); await evidence("B", "b1");
+  expect(queued(file).map((i) => [i.to, i.repo, i.role])).toEqual([["t1", "app", "lead"], ["t1", "app", "lead"]]);
+  delete hc.status.t1; hc.status.t2 = "working"; markLead(file, "t2");
+  hc.calls.length = 0;
+  expect(await flushNotifyQueue({ file, exec: hc.exec })).toEqual({ sent: 0, dropped: 0, pending: 2 });
+  expect(queued(file).map((i) => i.to)).toEqual(["t2", "t2"]);
+  hc.status.t2 = "idle";
+  expect(await flushNotifyQueue({ file, exec: hc.exec })).toEqual({ sent: 2, dropped: 0, pending: 0 });
+  expect(hc.sends()).toEqual([["send", "t2", "<loomr> 2 threads evidence ready: A (a1) · B (b1) · loomr show <T>"]]);
+});
+
+test("flushNotifyQueue: t1 still runs but loomr lead --force started t2 after it: the batch goes to t2", async () => {
+  const { file, hc, evidence } = await setup(["A"]);
+  markLead(file, "t1", 60_000);
+  markServe(file);
+  expect((await evidence("A", "a1")).out).toContain("queued t1 (working)");
+  markLead(file, "t2"); hc.status.t2 = "idle"; hc.status.t1 = "idle";
+  hc.calls.length = 0;
+  expect(await flushNotifyQueue({ file, exec: hc.exec })).toEqual({ sent: 1, dropped: 0, pending: 0 });
+  expect(hc.sends()).toEqual([["send", "t2", "<loomr> A evidence ready (a1) · loomr show A"]]);
+});
+
+test("flushNotifyQueue: notices queued under t1 and under t2 merge into one line for t2; the repo comes from the thread when the item has none", async () => {
+  const { file, hc } = await setup(["A", "B"], { t2: "idle", w1: "working" });
+  markLead(file, "t2");
+  enqueueNotification(file, { to: "t1", runtime: "hc", thread: "A", summary: "a1", msg: "m" }); // no repo: thread A's
+  enqueueNotification(file, { to: "t2", runtime: "hc", thread: "B", repo: "app", summary: "b1", msg: "m" });
+  expect(await flushNotifyQueue({ file, exec: hc.exec })).toEqual({ sent: 2, dropped: 0, pending: 0 });
+  expect(hc.sends()).toEqual([["send", "t2", "<loomr> 2 threads evidence ready: A (a1) · B (b1) · loomr show <T>"]]);
+});
+
+test("flushNotifyQueue: dropped only when the repo has no live Lead; a Lead of another repo never takes it; a non-lead item is not rerouted", async () => {
+  const { file, hc } = await setup(["A"], { t2: "idle", w1: "working" });
+  markLead(file, "t2", 0, "other");
+  enqueueNotification(file, { to: "t1", runtime: "hc", thread: "A", summary: "a1", msg: "m" });
+  expect(await flushNotifyQueue({ file, exec: hc.exec })).toEqual({ sent: 0, dropped: 1, pending: 0 });
+  markLead(file, "t2");
+  enqueueNotification(file, { to: "t1", runtime: "hc", thread: "A", role: "worker", summary: "a1", msg: "m" });
+  expect(await flushNotifyQueue({ file, exec: hc.exec })).toEqual({ sent: 0, dropped: 1, pending: 0 });
+  expect(hc.sends()).toEqual([]);
+  expect(queued(file)).toEqual([]);
 });

@@ -47,6 +47,14 @@ There is no "Done" button. A worker hands in evidence: the command, its exit cod
 
 <p align="center"><img src="assets/readme-ledger.png" width="900" alt="A verified thread opened to its event chain: intent, dispatched, progress, and evidence with command, exit 0 and commit"></p>
 
+### 5. An outline for what is not a task yet
+
+Each workspace has one outline, `outlines/<repo>.md`, kept next to the ledger. Jot raw notes there: in the right rail of the desktop web page, on the phone, in the Herdr panel, or with `loomr outline`.
+
+- **Clarify late.** A note stays put until you send or queue it. It reaches the Lead as a raw intent, with instructions to check the repo, restate what you mean and wait for your confirmation before dispatching any worker.
+- **Pull when there is room.** `loomr serve` hands a queued item over only when the repo has no `BLOCKED` thread, no working worker and an idle Lead.
+- **Sent stays sent.** A delivered item stays in place, struck through. Only the delivery code sets that mark: saving the outline cannot forge it, clear it or rewrite the sent line. You can still delete the line.
+
 ## Three-minute Quickstart
 
 ### Option A: Let your AI agent install it
@@ -114,6 +122,7 @@ Then tell the Lead what you want to ship.
 | **Chat** | your direct line to the Lead; send text and screenshots |
 | **Inbox** | only the decisions waiting on you; snooze one for `1d` or `3d` and it comes back |
 | **Threads** | every piece of work, searchable; `Quote` drops one into the Chat composer |
+| **Outline** | the workspace's notes; on a phone it opens from the top bar |
 
 <details>
 <summary><b>What <code>install.sh</code> changes on your machine</b></summary>
@@ -196,20 +205,30 @@ Running one coding agent is easy. Running five means five terminals to watch, qu
 
 Six principles shape both loops. The CLI, its guard hooks and the harness enforce what code can check; two short skills, [`skills/lead`](skills/lead/SKILL.md) and [`skills/loomr`](skills/loomr/SKILL.md), set the rules for the rest.
 
-1. **Mission Command, not micromanagement.** The Lead hands off the starting state, machine-checkable acceptance and disjoint `OWNS` / `MUST NOT TOUCH` boundaries; the worker owns the "how" in an isolated git worktree. `loomr guard` stops the Lead from editing business code itself.
+1. **Mission Command, not micromanagement.** The Lead hands off the starting state, machine-checkable acceptance and disjoint `OWNS` / `MUST NOT TOUCH` boundaries; the worker owns the "how" in an isolated git worktree. Parallelism is not the default: tightly coupled edits stay with one worker, and work fans out only when the boundaries decouple. `loomr guard` stops the Lead from editing business code itself.
 2. **Management by Exception.** Reversible decisions belong to the worker. Only irreversible actions (production deploys, secrets, external commitments) and product or taste calls reach you, as `blocked` cards you settle in one click.
 3. **One generalist Lead, pluggable skills.** Splitting a frontier model into PM, frontend and backend role-play agents only fractures its context. Each repo gets one all-purpose Lead (`loomr lead` refuses a second), and domain rules plug in as skills and repo harnesses.
 4. **Chat is the walkie-talkie, the Thread is the ledger.** Raw chat stays in the session as a cold archive, so rejected ideas never pollute downstream agents. Facts (`intent`, `decision`, `evidence`, `verify`) go into an append-only ledger that agents read by Progressive Disclosure, only as deep as they need: L0 `brief` → L1 `show --since` → L2 `body`.
-5. **`HEAD`-bound attestation.** A thread's status is derived from its facts, never set by hand: `VERIFIED` takes a passing `loomr verify` on the very commit the evidence names. A 2-round circuit breaker ends retry loops: after two failed rounds the Lead must fix the criteria or boundaries, or raise `blocked`.
-6. **Golden Path & Contract Ratcheting.** Acceptance and release are executable contracts, versioned with the code they accept. On contract drift, Drift & Stop-the-line: fix the contract and its test together, never bypass it. Every pitfall ratchets into a test-locked rule, which leaves only by Contract Pruning.
+5. **`HEAD`-bound attestation.** A thread's status is derived from its facts, never set by hand: `VERIFIED` takes a passing `loomr verify` on the very commit the evidence names. A 2-round circuit breaker ends retry loops: after two failed rounds the Lead must fix the criteria or boundaries, or raise `blocked`. Failed paths are kept as a Tabu list: `loomr reply --dead-end` records them on the thread, `loomr show` lists them at the top, and `--launch` hands the last five to the next worker.
+6. **Golden Path & Contract Ratcheting.** Acceptance and release are executable contracts, versioned with the code they accept. On contract drift, Drift & Stop-the-line: fix the contract and its test together, never bypass it. Every pitfall ratchets into a test-locked rule, which leaves only by Contract Pruning. Auto-Ratchet points at the candidates: a passing `loomr verify` prints a non-blocking 2-strike notice when the thread it verifies hit a dead end or repeated rework, or changed a production file that keeps getting fixed, and `loomr ratchet <T>` shows the evidence and a worker brief.
 
 In this repo the Golden Path is `scripts/harness.sh`, and any repo can adopt the same contract:
 
 | Contract | Rule |
 | --- | --- |
 | `check` | read-only acceptance in any checkout or worktree; this is what a worker hands in as evidence |
-| `ship` | close-out from the main checkout: `check`, install, restart, live probe; `--merge <branch>`, `--retire` and `--push` are opt-in |
+| `ship` | close-out from the main checkout: gate by blast radius, install, restart, live probe; `--merge <branch>`, `--retire` and `--push` are opt-in |
 | `GREEN` / `RED` | `GREEN` names the commit it holds for; `RED` stops at the first breach and names the stage and the log |
+
+Policy as Code: `ship` picks its gate from the paths a change touches, using `cli/policy.js` as `main` has it before the merge.
+
+| Tier | Paths | Gate |
+| --- | --- | --- |
+| `docs` | only root `*.md`, `docs/` or `preview.png` | fast gate: the public-surface test |
+| `standard` | anything else | the full `check` |
+| `critical` | `cli/guard.js`, `cli/policy.js`, `scripts/harness.sh`, `install.sh` | the full `check`, and a human review passed as `--ack-critical` |
+
+The path rules are a floor. With the optional decision model configured, it can only raise `standard` to `critical`, never lower a tier.
 
 ## Everyday commands
 
@@ -219,10 +238,13 @@ The Lead and its workers run most of these for you. They are plain CLI commands,
 | --- | --- |
 | `loomr lead` | start the repo's Lead here (`--agent agy\|claude\|codex\|pi`, `--model <m>`, `--name <label>`) |
 | `loomr ls` | list threads, blocked first; `--all` adds retired ones |
-| `loomr show <T>` | a thread's status and event chain; `--since <cursor>` for only what is new |
+| `loomr show <T>` | a thread's status, dead ends and event chain; `--since <cursor>` for only what is new |
 | `loomr post --repo <r> --title "..." --launch --model <m>` | post a thread and start a worker in its own worktree |
-| `loomr reply <T> --kind evidence\|blocked` | hand in evidence (`--cmd "..." --exit 0 --head <sha>`) or ask for a decision (`--blocked-kind needs_input\|awaiting_approval --option A --option B`) |
+| `loomr reply <T> --kind evidence\|blocked` | hand in evidence (`--cmd "..." --exit 0 --head <sha>`) or ask for a decision (`--blocked-kind needs_input\|awaiting_approval --option A --option B`); `--dead-end "<tried X; failed because Y>"` records a failed path (not with `--kind reply`) |
 | `loomr verify --repo <r> --head <sha> --cmd "..." --exit 0 --retire` | record a check of that commit; a pass makes matching threads `VERIFIED`, and `--retire` reclaims their terminals and worktrees |
+| `loomr ratchet <T>` | the 2-strike check on a thread, with a worker brief when it strikes (`--files <a,b>`, `--repo-dir <d>`) |
+| `loomr outline [read]` | print the workspace's outline (`--repo <r>`, `--json`) |
+| `loomr outline add <text>\|-` | append a note (`--repo <r>`); `--queue` marks it for the idle pull |
 | `loomr withdraw <T>` | drop a thread for good (a new fact, not a deletion) |
 | `loomr serve` | the web and mobile page on `127.0.0.1:4200` (`--host`, `--port`) |
 
@@ -259,7 +281,7 @@ It removes only what Loomr added: symlinks that point into a Loomr checkout (or 
 - **[Herdr](https://herdr.dev) & [`herdr-core` (`hc`)](https://github.com/herdrdev/herdr-core)**: the persistent terminal runtime and desktop host that runs Loomr's live agent sessions and its native `loomr` mod.
 - **[Flockbook](https://github.com/minchenlee/flockbook)** by Minchen Lee (MIT, see [`mods/loomr/LICENSE`](mods/loomr/LICENSE)): the upstream project Loomr's native Herdr mod (`mods/loomr`) is forked from. Chat also reads agent sessions through Flockbook's `flockbook-modfeed` helper, which `install.sh` downloads from Flockbook's release when it is missing.
 - **[Kubai Icons](https://github.com/kubai087/kubai-icons)** by Kubai087: the line-style UI icon system used across Loomr's web workbench and native Herdr mod.
-- **Loomr** adds the append-only thread ledger (`feed-v2.jsonl`), the Lead/Worker orchestration protocol and CLI, the single-Lead guard, the mobile and web workbench, and the `scripts/harness.sh` Golden Path contract.
+- **Loomr** adds the append-only thread ledger (`feed-v2.jsonl`), the Lead/Worker orchestration protocol and CLI, the single-Lead guard, the per-workspace outline, the mobile and web workbench, and the `scripts/harness.sh` Golden Path contract.
 
 ---
 

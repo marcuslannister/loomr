@@ -80,7 +80,7 @@ test("search matches every word across title, body, terminal and evidence", () =
 test("a reply goes to the blocked terminal first, then lands in the feed as a human reply", async () => {
   const calls = [];
   const feed = async (args) => { calls.push(args); return { code: 0, stdout: "", stderr: "" }; };
-  assert.deepEqual(await deliverReply(feed, snap("b", "BLOCKED:needs_input", { terminal: "t9" }), "  选 A  "), { ok: true, target: "t9" });
+  assert.deepEqual(await deliverReply(feed, snap("b", "BLOCKED:needs_input", { terminal: "t9" }), "  选 A  "), { ok: true, target: "t9", workerLive: true });
   assert.deepEqual(calls, [["send", "--raw", "t9", "选 A"], ["reply", "b", "--kind", "reply", "--role", "human", "选 A"]]);
   assert.deepEqual(replySteps(snap("x", "BLOCKED:needs_input"), "ok"), [["reply", "x", "--kind", "reply", "--role", "human", "ok"]]);
   assert.deepEqual(replySteps(snap("l", "LIVE:t3", { terminal: "t3" }), "ok").map((s) => s[0]), ["send", "reply"]);
@@ -88,12 +88,38 @@ test("a reply goes to the blocked terminal first, then lands in the feed as a hu
   assert.equal(await deliverReply(feed, snap("b", "OPEN"), "   "), null);
 });
 
-test("a failed send writes no reply and says which step failed", async () => {
+test("a send that fails for any reason but a gone terminal writes no reply and says which step failed", async () => {
+  for (const stderr of ["loomr: send to hc t9 failed: permission denied\n", "loomr: send to hc t9 failed: t9 is waiting on a question or a permission prompt. Answer it first; nothing was sent.\n"]) {
+    const calls = [];
+    const feed = async (args) => { calls.push(args[0]); return { code: 1, stdout: "", stderr }; };
+    assert.deepEqual(await deliverReply(feed, snap("b", "BLOCKED:needs_input", { terminal: "t9" }), "go"),
+      { ok: false, step: "send", target: "t9", note: stderr.trim() });
+    assert.deepEqual(calls, ["send"]);
+  }
   const calls = [];
-  const feed = async (args) => { calls.push(args[0]); return { code: 1, stdout: "", stderr: "feed: send to hc t9 failed: no such terminal\n" }; };
+  const feed = async (args) => { calls.push(args[0]); return args[0] === "send" ? { code: 0, stdout: "", stderr: "" } : { code: 1, stdout: "", stderr: "loomr: feed file is not writable\n" }; };
   assert.deepEqual(await deliverReply(feed, snap("b", "BLOCKED:needs_input", { terminal: "t9" }), "go"),
-    { ok: false, step: "send", target: "t9", note: "feed: send to hc t9 failed: no such terminal" });
-  assert.deepEqual(calls, ["send"]);
+    { ok: false, step: "reply", target: "t9", note: "loomr: feed file is not writable" });
+  assert.deepEqual(calls, ["send", "reply"]);
+});
+
+test("a blocked thread whose worker terminal is gone still gets the human's answer in the log, with workerLive false", async () => {
+  const dead = [
+    { code: 1, stdout: "", stderr: "loomr: send to hc t9 failed: t9 is not a live terminal any more; nothing was sent.\n" },
+    { code: 1, stdout: "", stderr: "loomr: send to hc t9 failed: no such terminal t9\n" },
+    { code: 1, stdout: JSON.stringify({ error: { kind: "not_found", message: "t9 not found" } }), stderr: "" },
+  ];
+  for (const answer of dead) {
+    const calls = [];
+    const feed = async (args) => { calls.push(args); return args[0] === "send" ? answer : { code: 0, stdout: "", stderr: "" }; };
+    assert.deepEqual(await deliverReply(feed, snap("b", "BLOCKED:needs_input", { terminal: "t9" }), " A "), { ok: true, target: "b", workerLive: false });
+    assert.deepEqual(calls, [["send", "--raw", "t9", "A"], ["reply", "b", "--kind", "reply", "--role", "human", "A"]]);
+  }
+  // No terminal to try at all: only the log, and no worker reached.
+  const calls = [];
+  const feed = async (args) => { calls.push(args[0]); return { code: 0, stdout: "", stderr: "" }; };
+  assert.deepEqual(await deliverReply(feed, snap("s", "STALE", { terminal: "t3" }), "ok"), { ok: true, target: "s", workerLive: false });
+  assert.deepEqual(calls, ["reply"]);
 });
 
 test("loadFeed re-reads a thread only when its update stamp changed", async () => {
@@ -136,7 +162,7 @@ test("against the real feed CLI, the panel's reply unblocks a thread with no ter
     const [blocked] = pendingOf(threads);
     assert.deepEqual([blocked.thread, blocked.blocked_reason], ["T1", "A or B?"]);
     assert.equal(events.get("T1").events.length, 2);
-    assert.deepEqual(await deliverReply(feed, blocked, "B"), { ok: true, target: "T1" });
+    assert.deepEqual(await deliverReply(feed, blocked, "B"), { ok: true, target: "T1", workerLive: false });
     const after = await loadFeed(feed);
     assert.deepEqual(pendingOf(after.threads), []);
     assert.deepEqual(after.events.get("T1").events.map((e) => [e.role, e.kind, e.body]).at(-1), ["human", "reply", "B"]);
@@ -188,7 +214,7 @@ test("a blocked card's options are its answers, the recommended one marked; a cl
   const calls = [];
   const feed = async (args) => { calls.push(args); return { code: 0, stdout: "", stderr: "" }; };
   const recommended = choicesOf(card).find((c) => c.recommended);
-  assert.deepEqual(await deliverReply(feed, card, recommended.label), { ok: true, target: "t9" });
+  assert.deepEqual(await deliverReply(feed, card, recommended.label), { ok: true, target: "t9", workerLive: true });
   assert.deepEqual(calls, [["send", "--raw", "t9", "B"], ["reply", "b", "--kind", "reply", "--role", "human", "B"]]);
 });
 
@@ -208,7 +234,7 @@ test("against the real feed CLI, a recommended option answers a blocked thread a
     const { threads } = await loadFeed(feed);
     const [card] = pendingOf(threads);
     assert.deepEqual(choicesOf(card), [{ label: "方案甲", recommended: false }, { label: "方案乙", recommended: true }]);
-    assert.deepEqual(await deliverReply(feed, card, choicesOf(card).find((c) => c.recommended).label), { ok: true, target: card.thread });
+    assert.deepEqual(await deliverReply(feed, card, choicesOf(card).find((c) => c.recommended).label), { ok: true, target: card.thread, workerLive: false });
     assert.deepEqual(pendingOf((await loadFeed(feed)).threads), []);
   } finally {
     await rm(dir, { recursive: true, force: true });

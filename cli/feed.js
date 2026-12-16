@@ -1,6 +1,6 @@
 import { openSync, closeSync, readSync, writeSync, readFileSync, statSync, mkdirSync, existsSync, writeFileSync, renameSync } from "node:fs";
 import { makeRuntime, runtimeOf, spawnExec } from "./runtime.js";
-import { enqueueNotification, recordRawSend, serveAlive, wasRawSent } from "./notify-queue.js";
+import { enqueueNotification, holds, liveSnapshot, recordRawSend, serveAlive, wasRawSent } from "./notify-queue.js";
 import { pinArtifacts, hrefOf, clip, oneLine, isLive, isReady, isStale } from "../mods/spec01-panel/panel.js";
 
 export { pinArtifacts, hrefOf, clip };
@@ -521,12 +521,13 @@ export function parseArgv(args) {
 
 const ROLE_CHOICES = { post: ["lead", "human"], reply: ["worker", "lead", "human"], withdraw: ["lead", "human"], supersede: ["lead", "human"], reparent: ["lead", "human"] };
 // Who hears about a reply, besides the log: the lead gets evidence, a human's answer and a worker's blocked; the
-// worker gets decisions. A lead that is the thread's own terminal already got the human's answer as raw text.
+// worker gets decisions. A lead notice names no terminal: which Lead of the repo is live is judged at delivery
+// (liveSnapshot().lead), the dispatcher first while it lives and nobody replaced it.
 function routeReply({ kind, role, target, body, summary, blockedKind }) {
-  const lead = target.dispatcher_terminal, short = clip(summary || body, 80);
-  if (kind === "evidence" && lead) return { kind, to: lead, summary: short, text: `evidence ready (${short})` };
-  if (kind === "reply" && role === "human" && lead && lead !== target.terminal) return { kind, to: lead, summary: short, text: `human answered (${short})` };
-  if (kind === "blocked" && role !== LEAD_ROLE && lead) return { kind, to: lead, summary: short, text: `BLOCKED:${blockedKind} (${short})` };
+  const short = clip(summary || body, 80);
+  if (kind === "evidence") return { kind, lead: true, summary: short, text: `evidence ready (${short})` };
+  if (kind === "reply" && role === "human") return { kind, lead: true, summary: short, text: `human answered (${short})` };
+  if (kind === "blocked" && role !== LEAD_ROLE) return { kind, lead: true, summary: short, text: `BLOCKED:${blockedKind} (${short})` };
   if (kind === "decision" && target.terminal) return { kind, to: target.terminal, runtime: target.runtime, text: `decision: ${clip(body, 120)}` };
   return null;
 }
@@ -837,18 +838,24 @@ export async function run(argv, deps = {}) {
     const tail = clock ? clock + "\n" : "";
     if (!written.duplicate && target && env.LOOM_NO_NOTIFY !== "1") {
       const note = routeReply({ kind: v.kind, role, target, body, summary: evidence?.summary, blockedKind: v["blocked-kind"] });
-      if (note && note.to !== terminal) {
+      if (note) {
         try {
-          const rt = makeRuntime(note.runtime ?? runtimeOf(note.to), { env, exec }), live = await rt.liveStatus();
-          if (live.has(note.to)) {
+          const snap = liveSnapshot({ file, env, exec }), bare = (t) => String(t ?? "").replace(/^hc:/, "");
+          const dest = note.lead
+            ? await snap.lead({ repo: target.repo, preferred: target.dispatcher_terminal, since: target.dispatched_at })
+            : { to: note.to, runtime: note.runtime ?? runtimeOf(note.to) };
+          // Never to the sender itself; a Lead that is the thread's own terminal already got the human's answer as raw text.
+          const to = dest?.to, skip = !dest || bare(to) === bare(terminal) || (note.kind === "reply" && bare(to) === bare(target.terminal));
+          const rt = skip ? null : makeRuntime(dest.runtime, { env, exec }), live = skip ? null : await snap.live(rt.name);
+          if (live?.has(to)) {
             if (note.kind === "reply") note.text += " · " + await workerGotIt(target, body, rt, live);
             const msg = `<loomr> ${target.thread} ${note.text} · loomr show ${target.thread}`;
-            // Interrupt-free: a lead mid-turn gets its copy later, merged, from serve's flush (cli/notify-queue.js).
-            if (note.kind !== "decision" && live.get(note.to) === "working" && serveAlive(file)) {
-              enqueueNotification(file, { to: note.to, runtime: rt.name, thread: target.thread, kind: note.kind, summary: note.summary, text: note.text, msg });
-              return { code: 0, out: done.out + `queued ${note.to} (working)\n` + tail };
+            // Interrupt-free: a lead mid-turn (or in a dialog) gets its copy later, merged, from serve's flush (cli/notify-queue.js).
+            if (note.lead && holds(live.get(to)) && serveAlive(file)) {
+              enqueueNotification(file, { to, runtime: rt.name, thread: target.thread, repo: target.repo, role: "lead", kind: note.kind, summary: note.summary, text: note.text, msg });
+              return { code: 0, out: done.out + `queued ${to} (${live.get(to)})\n` + tail };
             }
-            if ((await rt.send(note.to, msg)).ok) return { code: 0, out: done.out + `notified ${note.to}\n` + tail };
+            if ((await rt.send(to, msg)).ok) return { code: 0, out: done.out + `notified ${to}\n` + tail };
           }
         } catch {}
       }

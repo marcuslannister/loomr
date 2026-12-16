@@ -47,6 +47,14 @@ worker 需要你决定时，不会卡在某个没人看的终端里。问题会�
 
 <p align="center"><img src="assets/readme-ledger.png" width="900" alt="一条已验证线程的事件链：intent、dispatched、progress，以及带命令、exit 0 和 commit 的 evidence"></p>
 
+### 5. 还不算任务的想法，先记进 Outline
+
+每个工作区有一份自己的大纲 `outlines/<repo>.md`，和账本放在一起。零散想法随手记：桌面网页的右侧栏、手机、Herdr 面板，或 `loomr outline`。
+
+- **到时候再澄清。** 一条笔记会一直留在原处，直到你发送它或让它排队。它以原始意图的形式交给 Lead，并要求 Lead 先看仓库现状、复述你的意思，等你确认了才派 worker。
+- **有余量才拉取。** 仓库里没有 `BLOCKED` 线程、没有正在干活的 worker、且 Lead 空闲时，`loomr serve` 才把排队的条目交出去。
+- **发出去就算数。** 已送达的条目留在原处，划上删除线。这个标记只有投递代码能设置：保存大纲无法伪造、清除它，也改不了已发送的那一行。整行仍然可以删掉。
+
 ## 三分钟上手
 
 ### 方式一：直接让你的 AI Agent 帮你装
@@ -114,6 +122,7 @@ loomr lead          # 自动使用已安装的 agent CLI；也可以指定：--a
 | **Chat** | 你和 Lead 的直接对话，可发文字和截图 |
 | **Inbox** | 只放等你拍板的决定；可以推迟 `1d` 或 `3d`，到期自动回来 |
 | **Threads** | 全部工作，可搜索；点 `Quote` 把线程引用进 Chat 输入框 |
+| **Outline** | 工作区的笔记；手机上从顶栏打开 |
 
 <details>
 <summary><b><code>install.sh</code> 会改动你机器上的哪些东西</b></summary>
@@ -196,20 +205,30 @@ loomr config set worker.agent codex   # 不打开文件，直接改一个值
 
 两个循环都遵循六条原则。代码能检查的，由 CLI、guard 钩子和 harness 强制执行；其余的由两份简短的 skill 规定：[`skills/lead`](skills/lead/SKILL.md) 和 [`skills/loomr`](skills/loomr/SKILL.md)。
 
-1. **任务式指挥（Mission Command），不做微观管理。** Lead 只交代起始状态、机器可检查的验收标准，以及互不重叠的 `OWNS` / `MUST NOT TOUCH` 边界；「怎么做」由 worker 在独立的 git worktree 里决定。`loomr guard` 会拦住 Lead 亲自改业务代码。
+1. **任务式指挥（Mission Command），不做微观管理。** Lead 只交代起始状态、机器可检查的验收标准，以及互不重叠的 `OWNS` / `MUST NOT TOUCH` 边界；「怎么做」由 worker 在独立的 git worktree 里决定。并行不是默认选项：紧耦合的改动留给同一个 worker，边界能干净解耦时才拆开并行。`loomr guard` 会拦住 Lead 亲自改业务代码。
 2. **例外管理（Management by Exception）。** 可逆的决定归 worker。只有不可逆的操作（生产部署、密钥、对外承诺）和产品、品味上的取舍，才会变成 `blocked` 卡片，等你一键拍板。
 3. **一个全能 Lead，skill 可插拔。** 把前沿模型拆成产品、前端、后端几个角色来扮演，只会割裂上下文。每个仓库只有一个全能 Lead（`loomr lead` 会拒绝启动第二个），领域规则通过 skill 和仓库自己的 harness 接入。
 4. **Chat 是对讲机，Thread 是账本。** 原始对话留在会话里作冷存档，被否掉的想法不会污染下游 agent。事实（`intent`、`decision`、`evidence`、`verify`）写进只追加的账本，agent 按渐进式披露（Progressive Disclosure）读取，需要多深就读多深：L0 `brief` → L1 `show --since` → L2 `body`。
-5. **证明绑定 `HEAD`。** 线程状态由事实推导，谁也不能手动改：证据写的是哪个 commit，就要在那个 commit 上有一次通过的 `loomr verify`，才会变成 `VERIFIED`。验收另有 2 轮熔断，防止无休止地重试：两轮不过，Lead 必须修正验收标准或边界，或者发起 `blocked`。
-6. **Golden Path 与契约棘轮（Contract Ratcheting）。** 验收和发布都是可执行的契约，与它验收的代码一起做版本管理。契约漂移时立即停线（Drift & Stop-the-line），把契约和它的测试一起修好，绝不绕过。每个坑都变成一条由测试锁住的规则，只能通过 Contract Pruning 移除。
+5. **证明绑定 `HEAD`。** 线程状态由事实推导，谁也不能手动改：证据写的是哪个 commit，就要在那个 commit 上有一次通过的 `loomr verify`，才会变成 `VERIFIED`。验收另有 2 轮熔断，防止无休止地重试：两轮不过，Lead 必须修正验收标准或边界，或者发起 `blocked`。走不通的路记成禁忌表（Tabu list）：`loomr reply --dead-end` 写进线程，`loomr show` 在顶部列出，`--launch` 把最近五条交给下一个 worker。
+6. **Golden Path 与契约棘轮（Contract Ratcheting）。** 验收和发布都是可执行的契约，与它验收的代码一起做版本管理。契约漂移时立即停线（Drift & Stop-the-line），把契约和它的测试一起修好，绝不绕过。每个坑都变成一条由测试锁住的规则，只能通过 Contract Pruning 移除。自动棘轮（Auto-Ratchet）负责指出该锁哪里：`loomr verify` 通过时，如果所验收的线程走过死路或反复返工，或改动了一直在被修的生产文件，就打印一条不阻塞的 2-strike 提示；`loomr ratchet <T>` 给出证据和派给 worker 的任务说明。
 
 本仓库的 Golden Path 是 `scripts/harness.sh`，任何仓库都可以采用同一份契约：
 
 | 契约 | 规则 |
 | --- | --- |
 | `check` | 只读验收，任何检出或 worktree 都能跑；worker 交的证据就是它 |
-| `ship` | 在主检出里收尾：`check`、安装、重启、线上探测；`--merge <branch>`、`--retire`、`--push` 需显式开启 |
+| `ship` | 在主检出里收尾：按爆炸半径过闸、安装、重启、线上探测；`--merge <branch>`、`--retire`、`--push` 需显式开启 |
 | `GREEN` / `RED` | `GREEN` 写明对哪个 commit 成立；`RED` 停在第一处违约，给出阶段和日志 |
+
+Policy as Code：`ship` 按改动涉及的路径决定过哪道闸，判定用的是合并前 `main` 上的 `cli/policy.js`。
+
+| 档位 | 路径 | 门禁 |
+| --- | --- | --- |
+| `docs` | 只有根目录 `*.md`、`docs/` 或 `preview.png` | 快速门禁：public-surface 测试 |
+| `standard` | 其他改动 | 完整 `check` |
+| `critical` | `cli/guard.js`、`cli/policy.js`、`scripts/harness.sh`、`install.sh` | 完整 `check`，并由人审过后传 `--ack-critical` |
+
+路径规则是下限。配置了可选的决策模型时，它只能把 `standard` 升为 `critical`，不能降档。
 
 ## 常用命令
 
@@ -219,10 +238,13 @@ loomr config set worker.agent codex   # 不打开文件，直接改一个值
 | --- | --- |
 | `loomr lead` | 在当前目录启动仓库的 Lead（`--agent agy\|claude\|codex\|pi`、`--model <m>`、`--name <label>`） |
 | `loomr ls` | 列出线程，blocked 优先；`--all` 连已退役的一起列 |
-| `loomr show <T>` | 线程状态与事件链；`--since <cursor>` 只看新增 |
+| `loomr show <T>` | 线程状态、死路与事件链；`--since <cursor>` 只看新增 |
 | `loomr post --repo <r> --title "..." --launch --model <m>` | 发一条线程，并在独立 worktree 里启动 worker |
-| `loomr reply <T> --kind evidence\|blocked` | 交证据（`--cmd "..." --exit 0 --head <sha>`）或请你决定（`--blocked-kind needs_input\|awaiting_approval --option A --option B`） |
+| `loomr reply <T> --kind evidence\|blocked` | 交证据（`--cmd "..." --exit 0 --head <sha>`）或请你决定（`--blocked-kind needs_input\|awaiting_approval --option A --option B`）；`--dead-end "<tried X; failed because Y>"` 记录一条走不通的路（`--kind reply` 不可用） |
 | `loomr verify --repo <r> --head <sha> --cmd "..." --exit 0 --retire` | 记录对该 commit 的一次验收；通过后对应线程变为 `VERIFIED`，`--retire` 再回收它们的终端和 worktree |
+| `loomr ratchet <T>` | 对线程做 2-strike 检查，命中时附带 worker 任务说明（`--files <a,b>`、`--repo-dir <d>`） |
+| `loomr outline [read]` | 打印工作区大纲（`--repo <r>`、`--json`） |
+| `loomr outline add <text>\|-` | 追加一条笔记（`--repo <r>`）；`--queue` 标记为等空闲时拉取 |
 | `loomr withdraw <T>` | 永久撤下一条线程（追加一条事实，不是删除） |
 | `loomr serve` | Web 和手机页面，默认 `127.0.0.1:4200`（`--host`、`--port`） |
 
@@ -259,7 +281,7 @@ loomr verify --repo your-repo --head <sha> --cmd "bun test" --exit 0 --retire
 - **[Herdr](https://herdr.dev) 与 [`herdr-core`（`hc`）](https://github.com/herdrdev/herdr-core)**：持久终端运行时和桌面宿主，Loomr 的实时 agent 会话和原生 `loomr` mod 都跑在上面。
 - **[Flockbook](https://github.com/minchenlee/flockbook)**，作者 Minchen Lee（MIT，见 [`mods/loomr/LICENSE`](mods/loomr/LICENSE)）：Loomr 原生 Herdr mod（`mods/loomr`）fork 自这个上游项目。Chat 还通过 Flockbook 的 `flockbook-modfeed` 辅助程序读取 agent 会话；缺少时由 `install.sh` 从 Flockbook 的 release 下载。
 - **[Kubai Icons](https://github.com/kubai087/kubai-icons)**，作者 Kubai087：Loomr 的 Web 工作台和原生 Herdr mod 统一使用的线性 UI 图标系统。
-- **Loomr** 在此之上提供：只追加的线程账本（`feed-v2.jsonl`）、Lead/Worker 编排协议与 CLI、单 Lead 守卫、手机与 Web 工作台，以及 `scripts/harness.sh` 的 Golden Path 契约。
+- **Loomr** 在此之上提供：只追加的线程账本（`feed-v2.jsonl`）、Lead/Worker 编排协议与 CLI、单 Lead 守卫、按工作区划分的 Outline、手机与 Web 工作台，以及 `scripts/harness.sh` 的 Golden Path 契约。
 
 ---
 

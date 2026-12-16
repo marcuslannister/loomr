@@ -416,14 +416,22 @@ export function freshCount(items, now = Date.now()) {
   return Math.min(items.length, Math.max(GROUP_ROWS, n));
 }
 export const replySteps = (t, text) => [...(t.terminal && /^(LIVE|BLOCKED)/.test(t.status) ? [["send", "--raw", t.terminal, text]] : []), ["reply", t.thread, "--kind", "reply", "--role", "human", text]];
+// A send that failed because the terminal is gone (the runtime's not_found, in loomr send's words or hc's own).
+export const DEAD_TERMINAL = /not a live terminal|not_found|no such terminal/i;
+// The send to the worker's terminal, then the human reply into the log. A worker that exited while its thread waited is no
+// failure: the answer still goes into the log (that is what unblocks the thread), and workerLive: false says it reached no
+// terminal, with the thread as the target. Any other failed step stops there and names itself.
 export async function deliverReply(feed, thread, text) {
   const body = String(text ?? "").trim();
   if (!body) return null;
+  let workerLive = false;
   for (const args of replySteps(thread, body)) {
-    const r = await feed(args);
-    if (r.code !== 0) return { ok: false, step: args[0], target: thread.terminal ?? thread.thread, note: firstLine(r.stderr || r.stdout) || "exit " + r.code };
+    const r = await feed(args), send = args[0] === "send";
+    if (r.code === 0) { if (send) workerLive = true; continue; }
+    if (send && DEAD_TERMINAL.test(r.stderr + "\n" + r.stdout)) continue;
+    return { ok: false, step: args[0], target: thread.terminal ?? thread.thread, note: firstLine(r.stderr || r.stdout) || "exit " + r.code };
   }
-  return { ok: true, target: thread.terminal ?? thread.thread };
+  return { ok: true, target: workerLive ? thread.terminal : thread.thread, workerLive };
 }
 export const focusCommand = (terminal, { agents = [], panes = [] } = {}) =>
   panes.some((p) => p.terminal === terminal) ? ["pane.focus", { terminal }] : agents.some((a) => a.address === terminal) ? ["agent.focus", { terminal }] : ["terminal.peek", { terminal }];
