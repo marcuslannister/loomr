@@ -528,7 +528,7 @@ export function Chat(props) {
           {props.lead}
           {/* The rail picks the project; only while it is folded does the bar carry a picker. */}
           <Show when={props.picker}>
-            <Select label="Project" value={chat.repo} onChange={(v) => chat.pick(v)} placeholder="Pick a project" options={names().map((n) => ({ value: n, label: n }))}
+            <Select label="Project" value={chat.repo} onChange={(v) => chat.pick(v)} placeholder="Pick a project" options={names().map((n) => ({ value: n, label: props.label?.(n) ?? n }))}
               class="h-8 max-w-[40%] min-w-0 shrink bg-transparent px-2 text-[13.5px] font-[560] text-ink hover:bg-soft" />
             <span aria-hidden="true" class="shrink-0 text-ink-4">/</span>
           </Show>
@@ -578,7 +578,7 @@ export function Chat(props) {
             <Switch fallback={
               <>
                 <Show when={!chat.msgs.length && !chat.draft && !chat.waiting}>
-                  <Hello title={chat.repo ? <>Lead · <span class="font-mono">{chat.repo}</span></> : "Pick a project to start"} hint="Just you and the Lead here. Worker evidence reaches it in the background." />
+                  <Hello title={chat.repo ? <>Lead · <span class={(props.label?.(chat.repo) ?? chat.repo) === chat.repo ? "font-mono" : undefined}>{props.label?.(chat.repo) ?? chat.repo}</span></> : "Pick a project to start"} hint="Just you and the Lead here. Worker evidence reaches it in the background." />
                 </Show>
                 <For each={chat.msgs}>{(m, i) => (
                   <Show when={m.role === "human"} fallback={<div data-row="assistant"><Assistant qid={"m" + i()} onQuote={() => cite(messageQuote(m.text, m.ts))}><Markdown text={m.text} /></Assistant></div>}>

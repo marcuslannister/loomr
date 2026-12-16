@@ -258,6 +258,7 @@ It removes only what Loomr added: symlinks that point into a Loomr checkout (or 
 
 - **[Herdr](https://herdr.dev) & [`herdr-core` (`hc`)](https://github.com/herdrdev/herdr-core)**: the persistent terminal runtime and desktop host that runs Loomr's live agent sessions and its native `loomr` mod.
 - **[Flockbook](https://github.com/minchenlee/flockbook)** by Minchen Lee (MIT, see [`mods/loomr/LICENSE`](mods/loomr/LICENSE)): the upstream project Loomr's native Herdr mod (`mods/loomr`) is forked from. Chat also reads agent sessions through Flockbook's `flockbook-modfeed` helper, which `install.sh` downloads from Flockbook's release when it is missing.
+- **[Kubai Icons](https://github.com/kubai087/kubai-icons)** by Kubai087: the line-style UI icon system used across Loomr's web workbench and native Herdr mod.
 - **Loomr** adds the append-only thread ledger (`feed-v2.jsonl`), the Lead/Worker orchestration protocol and CLI, the single-Lead guard, the mobile and web workbench, and the `scripts/harness.sh` Golden Path contract.
 
 ---

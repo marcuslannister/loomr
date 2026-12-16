@@ -5,7 +5,7 @@ import { makeRuntime, runtimeOf, spawnExec } from "./runtime.js";
 import { flushNotifyQueue, recordRawSend, writeServePid, clearServePid } from "./notify-queue.js";
 import { chatHub, REPO_RE } from "./chat.js";
 import { guardedTerminals } from "./guard.js";
-import { listLiveOrchestrators, readOrchFeed, sendToOrch, sendCode, renameOrch, readOrchCard, answerOrch, approveOrch, modfeedBin, ORCH_TERMINAL_RE, FEED_LIMIT, PicRegistry, attachPics, helperCommands, readPicture, saveUpload, pasteFile, typeOfPath, IMAGE_TYPES, UPLOAD_MAX } from "./orch-bridge.js";
+import { terminalRepos, listLiveOrchestrators, readOrchFeed, sendToOrch, sendCode, renameOrch, readOrchCard, answerOrch, approveOrch, modfeedBin, ORCH_TERMINAL_RE, FEED_LIMIT, PicRegistry, attachPics, helperCommands, readPicture, saveUpload, pasteFile, typeOfPath, IMAGE_TYPES, UPLOAD_MAX } from "./orch-bridge.js";
 import { firstLine } from "../mods/spec01-panel/panel.js";
 import PAGE from "../web/dist/index.html" with { type: "text" };
 
@@ -21,19 +21,16 @@ async function queryHc(exec = spawnExec) {
   catch { return { list: [], sig: "0" }; }
 }
 
-function mapTerminals(list, current) {
-  const owner = new Map();
-  for (const t of current) if (t.terminal && (!owner.has(t.terminal) || String(t.updated) >= String(owner.get(t.terminal).updated))) owner.set(t.terminal, t);
+// hc's live terminals, each with its stable `repo` and owning `thread`, and `workspace`: Herdr's name for where it sits, a label only.
+function mapTerminals(list, identity) {
   const out = [];
   for (const t of list) {
     if (t?.state !== "live" || !t.address) continue;
-    const th = owner.get(t.address);
-    const repo = th?.repo || String(t.where ?? "").split(" / ")[0].trim() || (t.cwd ? basename(t.cwd) : null) || null;
-    out.push({ address: t.address, name: t.name ?? null, agent: t.agent ?? null, state: t.state, status: t.status ?? null, parent: t.parent ?? null, cwd: t.cwd ?? null, where: t.where ?? null, turn: t.turn ?? null, repo, thread: th?.thread ?? null });
+    const { repo, thread, workspace } = identity(t);
+    out.push({ address: t.address, name: t.name ?? null, agent: t.agent ?? null, state: t.state, status: t.status ?? null, parent: t.parent ?? null, cwd: t.cwd ?? null, where: t.where ?? null, turn: t.turn ?? null, repo, workspace, thread });
   }
   return out;
 }
-export const terminalsOf = async (current, exec = spawnExec) => mapTerminals((await queryHc(exec)).list, current);
 
 export async function state(file, { repo = null, env = process.env, exec = spawnExec, hcData = null } = {}) {
   const [events, hc] = await Promise.all([readEvents(file), hcData ? Promise.resolve(hcData) : queryHc(exec)]);
@@ -43,11 +40,11 @@ export async function state(file, { repo = null, env = process.env, exec = spawn
     : new Map([...hc.list.filter((t) => t?.state === "live").flatMap((t) => [t.address, t.name].filter(Boolean).map((id) => [id, t.status ?? null])),
       ...(liveCandidates(snapshots).some((t) => t.runtime === "rex") ? await makeRuntime("rex", { env, exec }).liveStatus() : [])]);
   withStatus(snapshots, live);
-  const current = [], inRepo = [], known = new Set(), stats = new Map();
+  const inRepo = [], known = new Set(), stats = new Map();
   for (const t of snapshots) {
     known.add(t.repo);
     if (t.retired) continue;
-    current.push(t); if (!repo || t.repo === repo) inRepo.push(t);
+    if (!repo || t.repo === repo) inRepo.push(t);
     const s = stats.get(t.repo) ?? stats.set(t.repo, { blocked: 0, latest: "" }).get(t.repo);
     if (t.status.startsWith("BLOCKED")) s.blocked++;
     if ((t.updated ?? "") > s.latest) s.latest = t.updated ?? "";
@@ -57,8 +54,8 @@ export async function state(file, { repo = null, env = process.env, exec = spawn
   const repos = [...stats.keys()].sort().map((r) => ({ repo: r, blocked: stats.get(r).blocked }));
   let chat_repo = null, best = "";
   for (const { repo: r } of repos) { const { latest } = stats.get(r); if (latest > best) { best = latest; chat_repo = r; } }
-  const terminals = mapTerminals(hc.list, current);
-  for (const t of terminals) known.add(t.repo);
+  const terminals = mapTerminals(hc.list, terminalRepos({ file, threads: snapshots, terminals: hc.list }));
+  for (const t of terminals) if (t.repo) known.add(t.repo);
   return { repo, threads, events: byThread, repos, chat_repo, terminals, known };
 }
 
@@ -97,8 +94,9 @@ export async function nudgeIdle({ file, env = process.env, exec = spawnExec, cha
     let agents = null;
     const hcAgents = async () => {
       if (agents) return agents;
-      const bare = (a) => String(a ?? "").replace(/^hc:/, ""), guarded = new Set([...guardedTerminals(file)].map(bare)), current = snaps.filter((t) => !t.retired);
-      agents = mapTerminals((await queryHc(exec)).list, current)
+      const bare = (a) => String(a ?? "").replace(/^hc:/, ""), guarded = new Set([...guardedTerminals(file)].map(bare));
+      const { list } = await queryHc(exec);
+      agents = mapTerminals(list, terminalRepos({ file, threads: snaps, terminals: list }))
         .filter((t) => !t.parent && !t.thread && t.agent && !SHELLS.has(String(t.agent).toLowerCase()))
         .sort((a, b) => Number(guarded.has(bare(b.address))) - Number(guarded.has(bare(a.address))));
       return agents;

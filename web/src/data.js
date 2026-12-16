@@ -82,8 +82,6 @@ export function createSnooze() {
   return { map, snooze: (thread, ms) => setMap(store.snooze(thread, ms)), unsnooze: (thread) => setMap(store.unsnooze(thread)) };
 }
 
-// A lead's repo as /api/orch/list reads it: the first segment of where, whatever thread its terminal owns.
-const repoOfWhere = (t) => String(t.where ?? "").split(" / ")[0].trim();
 export function createFeed() {
   const [repo, setRepoState] = createSignal(localStorage.getItem("loomr.repo") || "");
   const [all, setAll] = createSignal(null), [error, setError] = createSignal(null);
@@ -104,7 +102,7 @@ export function createFeed() {
       if (!r.ok) throw new Error(body.error || "HTTP " + r.status);
       etag = r.headers.get("etag");
       const scope = untrack(repo);
-      if (scope && !body.repos.some((x) => x.repo === scope) && !body.terminals.some((t) => t.repo === scope || repoOfWhere(t) === scope)) setRepo("");
+      if (scope && !body.repos.some((x) => x.repo === scope) && !body.terminals.some((t) => t.repo === scope)) setRepo("");
       setAll(body); setError(null);
     } catch (err) { if (!late()) setError(err.message); }
   };

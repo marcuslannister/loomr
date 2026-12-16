@@ -232,3 +232,15 @@ test("one fold style: every fold button is the same left chevron class, the work
   expect(herd).toMatch(/<span class="srow-count"/);
   expect(herd + css).not.toMatch(/data-sessions|Sessions \(|srow-fold|[▸▾]/);
 });
+
+test("spacesOf: a workspace's label is the Herdr name its Leads (else sessions) sit in; the repo stays its key", () => {
+  const terms = [
+    { address: "t2zq", agent: "antigravity", repo: "roubao", workspace: "Software factory" },
+    { address: "t9", agent: "claude-code", parent: "t2zq", repo: "roubao", thread: "R1", workspace: "Software factory" },
+    { address: "t5", agent: "codex", repo: "beta", workspace: null },
+    { address: "t6", agent: "codex", repo: "gamma", workspace: "软件工厂" },
+  ];
+  const s = spacesOf(terms, [{ terminal: "t2zq", repo: "roubao", workspace: "Software factory", guarded: true }, { terminal: "late", repo: "delta", workspace: "Delta Lab", guarded: true }]);
+  expect([...s.values()].map((x) => [x.repo, x.workspace])).toEqual([["roubao", "Software factory"], ["delta", "Delta Lab"], ["beta", null], ["gamma", "软件工厂"]]);
+  expect(orchOnly(s).get("roubao").workspace).toBe("Software factory");
+});

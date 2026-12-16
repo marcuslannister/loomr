@@ -55,6 +55,8 @@ export function createTree({ feed, chat, orch, orchs, focus, setFocus, valid }) 
   };
   return {
     spaces, directory: all, repos, current, orchRow, shells, terms,
+    // What a repo is called on screen: the Herdr workspace name it sits in, else the repo itself. Every key stays the repo.
+    label: (r) => all().get(r)?.workspace || r,
     toggleShells: () => setShells((s) => !s),
     orchMode, noOrch: () => orchMode() && ready() && !spaces().size,
     toggleOrchMode: () => {

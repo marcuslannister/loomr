@@ -31,12 +31,13 @@ export function treeOf(terms) {
 // runs it even when its thread belongs to another repo: that repo only counts it in `away` ([{ t, repo: where it sits }]).
 // Every other root, with its own subtree, is a session of its repo. A Lead somebody named carries `name`; Leads of one repo that
 // would read the same (one name, or unnamed on one engine) also get `tag`, the "#1"/"#2" of their Chat capsules.
+// `workspace`: what Herdr calls the space its Leads (else its sessions) sit in, a label a person may rename; the repo stays the key.
 export function spacesOf(terms, list = []) {
-  const out = new Map(), at = (repo) => out.get(repo) ?? out.set(repo, { repo, orchs: [], sessions: [], away: [] }).get(repo);
+  const out = new Map(), at = (repo) => out.get(repo) ?? out.set(repo, { repo, workspace: null, orchs: [], sessions: [], away: [] }).get(repo);
   const leads = new Map(), names = new Map(list.filter((o) => o.custom_name).map((o) => [o.terminal, o.custom_name]));
   for (const o of leadsOf(list, terms)) {
     if (!o.orch || leads.has(o.terminal)) continue;
-    const lead = { id: o.terminal, repo: o.repo, t: { address: o.terminal, agent: o.agent, status: o.status, cwd: o.cwd }, workers: [], ...(o.custom_name ? { name: o.custom_name } : {}) };
+    const lead = { id: o.terminal, repo: o.repo, t: { address: o.terminal, agent: o.agent, status: o.status, cwd: o.cwd, workspace: o.workspace ?? null }, workers: [], ...(o.custom_name ? { name: o.custom_name } : {}) };
     leads.set(o.terminal, lead); at(o.repo).orchs.push(lead);
   }
   let home = null;
@@ -47,7 +48,9 @@ export function spacesOf(terms, list = []) {
     home.rows.push({ t: !depth && names.has(t.address) ? { ...t, name: names.get(t.address) } : t, depth });
     if (t.repo !== home.repo) at(t.repo).away.push({ t, repo: home.repo });
   }
-  for (const { orchs } of out.values()) {
+  for (const s of out.values()) {
+    const { orchs } = s;
+    s.workspace = [...orchs.map((o) => o.t), ...s.sessions.map((x) => x.t)].map((t) => t.workspace).find(Boolean) ?? null;
     const tags = repeatTags(orchs.map((o) => ({ terminal: o.id, label: o.name ?? orchAgent(o.t.agent) })), (o) => o.label);
     for (const o of orchs) if (tags[o.id]) o.tag = tags[o.id];
   }

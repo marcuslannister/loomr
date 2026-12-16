@@ -80,17 +80,17 @@ const TONES = { a: [[238, 240, 255], [190, 198, 245]], b: [[255, 244, 230], [242
 const PIC = (digest, width, height, extra = {}) => ({ format: "png", width, height, offset: 1000 + width, index: 0, digest, ...extra });
 const TERM = "$ bun test\nbun test v1.4.4\n\ntests/serve.test.js:\n✓ GET / serves the built web/dist page whole\n✓ POST /api/reply sends to the live terminal first\n\n 158 pass\n 0 fail\nRan 158 tests across 13 files. [5.31s]\n$ ";
 const HC = { terminals: [
-  { address: "t1", agent: "antigravity", cwd: "/Users/me/alpha", state: "live", status: "idle", turn: 40, where: "alpha / 1" },
-  { address: "t2", agent: "claude-code", cwd: "/Users/me/alpha", state: "live", status: "working", turn: 7, where: "alpha / 6" },
-  { address: "t2qm", agent: "antigravity", cwd: "/Users/me/alpha", state: "live", status: "idle", turn: 2, where: "alpha / 7" },
-  { address: "t9", name: "claude-web-ui", agent: "claude-code", parent: "t1", cwd: "/Users/me/alpha-web-ui", state: "live", status: "working", turn: 12, where: "alpha / web-ui" },
-  { address: "t8", name: "vite-dev", agent: "node", parent: "t9", cwd: "/Users/me/alpha-web-ui/web", state: "live", turn: 0, where: "alpha / web-ui" },
-  { address: "t6", name: "claude-web-perm", agent: "claude-code", parent: "t1", cwd: "/Users/me/alpha-web-perm", state: "live", status: "blocked", turn: 4, where: "alpha / 5" },
-  { address: "t7", name: "claude-web-dist", agent: "claude-code", parent: "t1", cwd: "/Users/me/alpha-web-dist", state: "live", status: "done", turn: 3, where: "alpha / 2" },
-  { address: "t5", agent: "zsh", cwd: "/Users/me/alpha", state: "live", turn: 0, where: "alpha / 3" },
+  { address: "t1", agent: "antigravity", cwd: "/Users/me/alpha", state: "live", status: "idle", turn: 40, where: "Software factory / 1" },
+  { address: "t2", agent: "claude-code", cwd: "/Users/me/alpha", state: "live", status: "working", turn: 7, where: "Software factory / 6" },
+  { address: "t2qm", agent: "antigravity", cwd: "/Users/me/alpha", state: "live", status: "idle", turn: 2, where: "Software factory / 7" },
+  { address: "t9", name: "claude-web-ui", agent: "claude-code", parent: "t1", cwd: "/Users/me/alpha-web-ui", state: "live", status: "working", turn: 12, where: "Software factory / web-ui" },
+  { address: "t8", name: "vite-dev", agent: "node", parent: "t9", cwd: "/Users/me/alpha-web-ui/web", state: "live", turn: 0, where: "Software factory / web-ui" },
+  { address: "t6", name: "claude-web-perm", agent: "claude-code", parent: "t1", cwd: "/Users/me/alpha-web-perm", state: "live", status: "blocked", turn: 4, where: "Software factory / 5" },
+  { address: "t7", name: "claude-web-dist", agent: "claude-code", parent: "t1", cwd: "/Users/me/alpha-web-dist", state: "live", status: "done", turn: 3, where: "Software factory / 2" },
+  { address: "t5", agent: "zsh", cwd: "/Users/me/alpha", state: "live", turn: 0, where: "Software factory / 3" },
   { address: "t4", name: "beta-docs", agent: "claude-code", cwd: "/Users/me/beta", state: "live", status: "done", turn: 2, where: "beta / 1" },
-  { address: "t3", agent: "claude-code", cwd: "/Users/me/alpha", state: "exited", where: "alpha / 4" },
-  { address: "t11", name: "release-notes", agent: "claude-code", parent: "t3", cwd: "/Users/me/alpha", state: "live", status: "idle", turn: 1, where: "alpha / 8" }, // its parent is gone: an independent session
+  { address: "t3", agent: "claude-code", cwd: "/Users/me/alpha", state: "exited", where: "Software factory / 4" },
+  { address: "t11", name: "release-notes", agent: "claude-code", parent: "t3", cwd: "/Users/me/alpha", state: "live", status: "idle", turn: 1, where: "Software factory / 8" }, // its parent is gone: an independent session
 ] };
 // The live orchestrators' structured conversations, as flockbook-modfeed would stream them; hc send to one appends the turn
 // and its answer, like the real orchestrator replying in Herdr. t4 (beta) is live but unknown to modfeed: an error row.
@@ -696,6 +696,17 @@ scenes.desk = async () => {
     if (await page.locator('[data-terminal="t3"]').count()) throw new Error("exited terminal shown");
     await page.getByLabel("Ask Lead").waitFor();
     await page.getByRole("tab", { name: /Inbox/ }).waitFor();
+  });
+  await step("desktop: a renamed Herdr workspace (Software factory) labels repo alpha's row, keyed and talking by the repo, with no 4xx", async () => {
+    const row = page.locator('[data-space="alpha"]');
+    const label = (await row.locator("span").first().innerText()).replace(/\s+/g, " ").trim(), repo = (await row.locator("[data-space-repo]").innerText()).trim();
+    if (!label.startsWith("Software factory") || repo !== "alpha") throw new Error("alpha's row reads: " + label + " / " + repo);
+    if (await page.locator('[data-space="Software factory"], [data-space="Software-factory"]').count()) throw new Error("the workspace name became a repo of its own");
+    const s = await page.evaluate(() => fetch("/api/state").then((r) => r.json()));
+    const t1 = s.terminals.find((t) => t.address === "t1");
+    if (t1?.repo !== "alpha" || t1.workspace !== "Software factory") throw new Error("t1 is " + JSON.stringify(t1));
+    const codes = await page.evaluate(() => Promise.all(["/api/orch/list?repo=alpha", "/api/chat/history?repo=alpha"].map((u) => fetch(u).then((r) => r.status))));
+    if (codes.some((c) => c !== 200)) throw new Error("statuses " + codes);
   });
   await step("desktop right column has exactly 2 tabs: Inbox | Threads", async () => {
     const tabs = await page.getByRole("tab").allInnerTexts();
@@ -2242,9 +2253,13 @@ scenes.phoneBar = async () => {
       await pane.getByText("收到：手机上接着问").waitFor();
       if (await bar.count()) throw new Error("a bar over a lone session");
       if ((await top()) !== 0) throw new Error("the chat starts " + (await top()) + "px down");
-      if ((await p.locator("[data-here]").innerText()).trim() !== "alpha") throw new Error("the top row does not name the chat's project: " + (await p.locator("[data-here]").innerText()));
-      const clipped = await p.locator("[data-here]").evaluate((el) => { const t = el.firstChild, was = t.data, cut = () => el.scrollWidth > el.clientWidth; const a = cut(); t.data = "nawaban"; const b = cut(); t.data = was; return [a, b]; });
+      // alpha sits in a Herdr workspace its owner renamed: the top row reads that name, the Chat still talks to repo alpha.
+      if ((await p.locator("[data-here]").innerText()).trim() !== "Software factory") throw new Error("the top row does not name the chat's workspace: " + (await p.locator("[data-here]").innerText()));
+      // A project name fits whole; a longer workspace name a person chose ends in an ellipsis, whole in its title.
+      const clipped = await p.locator("[data-here]").evaluate((el) => { const t = el.firstChild, was = t.data, cut = () => el.scrollWidth > el.clientWidth; t.data = "alpha"; const a = cut(); t.data = "nawaban"; const b = cut(); t.data = was; return [a, b]; });
       if (clipped.some(Boolean)) throw new Error("the phone's only project name is cut at 390px beside the Inbox count: alpha, nawaban " + clipped);
+      const long = await p.locator("[data-here]").evaluate((el) => [getComputedStyle(el).textOverflow, el.title]);
+      if (long[0] !== "ellipsis" || long[1] !== "Software factory") throw new Error("a long workspace name is not ellipsized with its whole name in the title: " + long);
       if ((await p.getByLabel("Ask Lead").getAttribute("placeholder")) !== "Message Lead · agy…") throw new Error("the composer does not name the session");
       for (const w of [375, 360, 320, 390]) { await p.setViewportSize({ width: w, height: 844 }); await clean(w + " lone session"); }
       await p.waitForTimeout(300);

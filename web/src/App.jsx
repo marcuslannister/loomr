@@ -18,8 +18,8 @@ const ALL = "__all__";
 const ANSWER_HOLD_MS = 60_000;
 
 const ScopeSelect = (props) => (
-  <Select label="Project scope" value={props.feed.repo() || ALL} onChange={(v) => props.onPick(v === ALL ? "" : v)} mono={Boolean(props.feed.repo())}
-    options={[{ value: ALL, label: "All" }, ...(props.feed.data()?.repos ?? []).map((r) => ({ value: r.repo, label: r.repo, hint: r.blocked > 0 ? r.blocked : undefined }))]}
+  <Select label="Project scope" value={props.feed.repo() || ALL} onChange={(v) => props.onPick(v === ALL ? "" : v)} mono={Boolean(props.feed.repo()) && props.label(props.feed.repo()) === props.feed.repo()}
+    options={[{ value: ALL, label: "All" }, ...(props.feed.data()?.repos ?? []).map((r) => ({ value: r.repo, label: props.label(r.repo), hint: r.blocked > 0 ? r.blocked : undefined }))]}
     icon={<Show when={props.feed.repo()} fallback={<Layers class="size-3.5 shrink-0 text-ink-3" />}><FolderGit2 class="size-3.5 shrink-0 text-ink-3" /></Show>}
     class={cn("h-8 rounded-[10px] bg-transparent px-2.5 text-[12.5px] font-[560] text-ink-2 hover:bg-soft hover:text-ink", props.class)} />
 );
@@ -175,10 +175,10 @@ export default function App() {
     </Show>
   );
   const chatThreads = createMemo(() => (feed.all()?.threads ?? []).filter((t) => t.repo === chat.repo));
-  const chatView = () => <Chat chat={chat} orch={orch} threads={chatThreads()} events={feed.all()?.events ?? {}} act={act} repos={d()?.repos ?? []} quote={quote()} onQuoted={() => setQuote(null)} lead={expandBtn()} phone={!wide()} picker={wide() && !sideOpen()} />;
+  const chatView = () => <Chat chat={chat} orch={orch} threads={chatThreads()} events={feed.all()?.events ?? {}} act={act} repos={d()?.repos ?? []} label={tree.label} quote={quote()} onQuoted={() => setQuote(null)} lead={expandBtn()} phone={!wide()} picker={wide() && !sideOpen()} />;
   const center = () => <Show when={focus()} keyed fallback={chatView()}>{(f) => <WorkerView id={f.id ?? f} thread={f.thread} data={feed.all()} onBack={() => setFocus(null)} act={act} lead={expandBtn()} />}</Show>;
   // The phone's one project label: over the Chat the project it talks to (the scope may be All), elsewhere the scope.
-  const here = () => (tab() === "chat" && !focus() && chat.repo) || feed.repo() || "All";
+  const here = () => { const r = (tab() === "chat" && !focus() && chat.repo) || feed.repo(); return r ? tree.label(r) : "All"; };
   const themeBtn = () => (
     <button type="button" class="icon-btn max-lg:size-10" onClick={() => theme.toggle()} aria-label={theme.dark() ? "Light mode" : "Dark mode"} title={theme.dark() ? "Light mode" : "Dark mode"}>
       <Show when={theme.dark()} fallback={<Moon />}><Sun /></Show>
@@ -222,7 +222,7 @@ export default function App() {
             <button type="button" aria-label="Open workspaces" title="Workspaces" onClick={() => setDrawer(true)}
               class="flex h-10 min-w-0 flex-[1_1_auto] cursor-pointer items-center gap-2 rounded-[10px] px-1.5 text-left text-[14px] font-[620] text-ink transition-colors hover:bg-soft">
               <span class="relative flex shrink-0"><Menu class="size-[18px] text-ink-2" /><Show when={(d()?.repos ?? []).some((r) => r.blocked > 0)}><span class="dot red absolute -top-0.5 -right-1" /></Show></span>
-              <span data-here class="min-w-0 truncate">{here()}</span>
+              <span data-here class="min-w-0 truncate" title={here()}>{here()}</span>
             </button>
             <TabsList class="shrink-0">{TABS.map((t) => <Trigger t={t} />)}</TabsList>
             <div class="flex flex-[1_0_2.5rem] justify-end">{themeBtn()}</div>
@@ -238,7 +238,7 @@ export default function App() {
           <div class="flex min-h-0 min-w-0 flex-col overflow-hidden pl-1">
             <div class="flex h-13 min-w-0 shrink-0 items-center gap-2 px-3">
               <TabsList class="shrink-0">{TABS.slice(1).map((t) => <Trigger t={t} desk />)}</TabsList>
-              <Show when={!sideOpen()}><ScopeSelect feed={feed} onPick={tree.scope} class="max-w-40 min-w-0" /></Show>
+              <Show when={!sideOpen()}><ScopeSelect feed={feed} label={tree.label} onPick={tree.scope} class="max-w-40 min-w-0" /></Show>
               <div class="ml-auto flex shrink-0 items-center">{themeBtn()}</div>
             </div>
             <Board />

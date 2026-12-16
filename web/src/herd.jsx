@@ -198,7 +198,9 @@ export function Sidebar(props) {
             <ChevronRight class={cn("chev", open() && "open")} />
           </button>
           <button type="button" data-space={p.r} data-scope={scoped() ? "true" : undefined} aria-current={scoped() ? "location" : undefined} class="srow-name" onClick={() => tree.scope(p.r)}>
-            <span class="min-w-0 flex-1 truncate">{p.r}</span>
+            <span class="min-w-0 flex-1 truncate" title={tree.label(p.r) !== p.r ? tree.label(p.r) + " · " + p.r : undefined}>
+              {tree.label(p.r)}<Show when={tree.label(p.r) !== p.r}><span data-space-repo class="ml-1.5 font-mono text-[11.5px] font-normal text-ink-3">{p.r}</span></Show>
+            </span>
             <Running n={running()} />
             <Bang n={needs().get(p.r)?.size ?? 0} />
           </button>

@@ -72,7 +72,7 @@ test("listLiveOrchestrators: guarded first, then working; drops child workers, s
   const file = await feedFile(), { exec } = fakeExec();
   const all = await listLiveOrchestrators({ file, exec, env: {} });
   expect(all.map((o) => o.terminal)).toEqual(["t10", "t11", "t14", "t16"]);
-  expect(all[0]).toEqual({ terminal: "t10", repo: "alpha", cwd: "/w/alpha", agent: "claude-code", name: null, status: "idle", guarded: true, turn: 900 });
+  expect(all[0]).toEqual({ terminal: "t10", repo: "alpha", workspace: "alpha", cwd: "/w/alpha", agent: "claude-code", name: null, status: "idle", guarded: true, turn: 900 });
   expect(all.slice(1).every((o) => !o.guarded)).toBe(true);
   expect(all.find((o) => o.terminal === "t16").repo).toBe("gamma"); // no "where": repo from cwd
   expect((await listLiveOrchestrators({ file, exec, env: {}, repo: "alpha" })).map((o) => o.terminal)).toEqual(["t10", "t11"]);
