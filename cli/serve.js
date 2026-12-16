@@ -6,6 +6,7 @@ import { flushNotifyQueue, recordRawSend, writeServePid, clearServePid } from ".
 import { chatHub, REPO_RE } from "./chat.js";
 import { guardedTerminals } from "./guard.js";
 import { terminalRepos, listLiveOrchestrators, readOrchFeed, sendToOrch, sendCode, renameOrch, readOrchCard, answerOrch, approveOrch, modfeedBin, ORCH_TERMINAL_RE, FEED_LIMIT, PicRegistry, attachPics, helperCommands, readPicture, saveUpload, pasteFile, typeOfPath, IMAGE_TYPES, UPLOAD_MAX } from "./orch-bridge.js";
+import { outlineView, saveOutline, promoteOutlineNode, flushOutlineQueue, OUTLINE_FLUSH_MS } from "./outline.js";
 import { firstLine } from "../mods/spec01-panel/panel.js";
 import PAGE from "../web/dist/index.html" with { type: "text" };
 
@@ -415,6 +416,25 @@ export function handler({ env = process.env, exec, chat, modfeedTimeoutMs, state
         try { await chat[action](repo, text); } catch (e) { return bad(502, String(e?.message ?? e)); }
         return json({ ok: true, repo });
       }
+      // The outlines (cli/outline.js), one per workspace. GET ?repo= reads one; POST save {repo, nodes} writes it (the server's
+      // queued and promoted marks, and a promoted node's text, are kept whatever the page sends); POST promote {repo, nodeId,
+      // targetRepo?, terminal?, includeAncestors?, mode} hands an item of repo's outline to targetRepo's Lead (repo's by
+      // default) now, or queues it for the idle pull, or unqueues it.
+      if (req.method === "GET" && path === "/api/outline") {
+        const r = outlineView(file, url.searchParams.get("repo") ?? "");
+        return r.ok ? json(r, 200, { "cache-control": "no-store" }) : bad(r.code, r.error);
+      }
+      if (path === "/api/outline/save" || path === "/api/outline/promote") {
+        const { input, error } = await jsonPost(req); if (error) return error;
+        if (!input || typeof input !== "object" || Array.isArray(input)) return bad(400, "needs a JSON object body");
+        const r = path === "/api/outline/save" ? await saveOutline({ file, repo: input.repo, nodes: input.nodes })
+          : await promoteOutlineNode({ file, repo: input.repo, nodeId: input.nodeId, targetRepo: input.targetRepo ?? null, terminal: input.terminal ?? null, includeAncestors: input.includeAncestors ?? true,
+            mode: input.mode ?? "now", env, exec: runExec, terminals: (await getHc()).list, chat });
+        if (!r.ok) return json({ ok: false, error: r.error, ...(r.kind ? { kind: r.kind } : {}) }, r.code ?? 500);
+        if (r.delivered?.terminal) dropFeed(r.delivered.terminal);
+        const { code, ...out } = r;
+        return json(out, 200, { "cache-control": "no-store" });
+      }
       if (path === "/api/reply") {
         const { input, error } = await jsonPost(req); if (error) return error;
         const thread = str(input, "thread"), text = str(input, "text", true);
@@ -444,21 +464,25 @@ export function handler({ env = process.env, exec, chat, modfeedTimeoutMs, state
 }
 
 export const NOTIFY_FLUSH_MS = 2000;
-export const serve = ({ host = "127.0.0.1", port = 4200, env = process.env, exec, chat, nudgeEveryMs = NUDGE_EVERY_MS, nudge = nudgeIdle, notifyFlushMs = NOTIFY_FLUSH_MS, flush = flushNotifyQueue, stateTickMs } = {}) => {
+// outlineFlushMs: how often the outline idle pull runs (0: never), one run at a time.
+export const serve = ({ host = "127.0.0.1", port = 4200, env = process.env, exec, chat, nudgeEveryMs = NUDGE_EVERY_MS, nudge = nudgeIdle, notifyFlushMs = NOTIFY_FLUSH_MS, flush = flushNotifyQueue, outlineFlushMs = OUTLINE_FLUSH_MS, outlineFlush = flushOutlineQueue, stateTickMs } = {}) => {
   const file = env.FEED_FILE || DEFAULT_FILE;
   chat ??= defaultChat(file, env, exec);
   const watch = () => readEvents(file).then(chat.watch, () => {}), nudgedMap = new Map();
   watch();
   const timers = [setInterval(watch, 3000)];
   if (nudgeEveryMs > 0) timers.push(setInterval(() => Promise.resolve().then(() => nudge({ file, env, exec, chat, now: Date.now(), nudgedMap })).catch(() => {}), nudgeEveryMs));
-  if (notifyFlushMs > 0) {
-    let flushing = false;
+  // A periodic job that never overlaps itself: a tick that finds the last run still going is skipped.
+  const every = (ms, job) => {
+    let busy = false;
     timers.push(setInterval(() => {
-      if (flushing) return;
-      flushing = true;
-      Promise.resolve().then(() => flush({ file, env, exec, now: Date.now() })).catch(() => {}).finally(() => { flushing = false; });
-    }, notifyFlushMs));
-  }
+      if (busy) return;
+      busy = true;
+      Promise.resolve().then(job).catch(() => {}).finally(() => { busy = false; });
+    }, ms));
+  };
+  if (notifyFlushMs > 0) every(notifyFlushMs, () => flush({ file, env, exec, now: Date.now() }));
+  if (outlineFlushMs > 0) every(outlineFlushMs, () => outlineFlush({ file, env, exec, now: Date.now() }));
   for (const t of timers) t.unref?.();
   const handle = handler({ env, exec, chat, stateTickMs }), server = Bun.serve({ hostname: host, port, idleTimeout: 0, fetch: handle }), stop = server.stop.bind(server);
   try { writeServePid(file); } catch {}

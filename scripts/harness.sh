@@ -3,19 +3,22 @@
 # Slow path: the first broken contract stops the run with a RED diagnosis (<= 2 KB, stderr) naming the stage, the breach
 # and the log to open. On drift, stop the line: change the contract here and in tests/harness.test.js in one commit.
 #   check  read-only: builds go to a temp dir, and a run that changes the checkout is RED. GREEN names the commit it holds for.
-#   ship   main checkout only: [merge] -> check -> install.sh -> restart -> live GET -> [retire] -> [push].
+#   ship   main checkout only: policy -> [merge] -> gate -> install.sh -> restart -> live GET -> [retire] -> [push].
+#          policy is cli/policy.js as main has it before the merge, so a branch cannot reclassify itself. Its tier picks
+#          the gate: docs runs the fast gate, standard the full check, critical the full check after --ack-critical.
 # The whole script is parsed before main runs, so a merge that rewrites this file cannot change a run in progress.
 set -uo pipefail
 
 usage() {
   cat <<'EOF'
 usage: harness.sh check
-       harness.sh ship [--merge <branch>] [--retire] [--head <sha>] [--push] [--message <text>]
-  --merge    merge <branch> into main first; undone if the check fails
-  --retire   loomr verify --retire once live, then remove the merged worktree, then its branch
-  --head     the evidence head to verify (default: tip of --merge, else HEAD)
-  --push     publish main's tree as one commit on origin/main as LOOMR_PUSH_USER, then restore the gh account
-  --message  that commit's message (default: HEAD's)
+       harness.sh ship [--merge <branch>] [--ack-critical] [--retire] [--head <sha>] [--push] [--message <text>]
+  --merge         merge <branch> into main first; undone if the gate fails
+  --ack-critical  a human reviewed this change: ship refuses a critical tier (cli/policy.js) without it
+  --retire        loomr verify --retire once live, then remove the merged worktree, then its branch
+  --head          the evidence head to verify (default: tip of --merge, else HEAD)
+  --push          publish main's tree as one commit on origin/main as LOOMR_PUSH_USER, then restore the gh account
+  --message       that commit's message (default: HEAD's)
 env: LOOMR_ROOT LOOMR_LIVE_URL LOOMR_LIVE_WAIT LOOMR_SERVICE LOOMR_REPO LOOMR_PUSH_URL LOOMR_PUSH_USER LOOMR_LOG_BASE LOOMR_LAUNCHCTL
 EOF
 }
@@ -36,7 +39,7 @@ excerpt() { # <log>: a short log whole; a long one as its key lines (numbered) a
   tail -c 450 "$plain" | utf8
 }
 
-fail() { # <breach> [log] [exit code]
+fail() { # <breach> [log] [exit code]; $NEXT is the advice line
   {
     echo "RED $MODE · stage: $STAGE"
     printf 'breach: %s\n' "$1" | head -c 420 | utf8
@@ -98,14 +101,35 @@ build_to() { cd "$ROOT/web" && bun run build --outDir "$1" --emptyOutDir; }
 # What a verdict is about: the commit, the uncommitted paths and their content.
 tree_state() { git_ rev-parse HEAD && git_ status --porcelain && git_ diff --binary HEAD | shasum -a 1; }
 
-check() {
-  local p a b dist="$ROOT/web/dist/index.html"
+contract() {
+  local p
   STAGE=contract
   need bun shasum git
-  for p in install.sh web/package.json web/bun.lock web/smoke.js web/dist/index.html; do
+  for p in install.sh web/package.json web/bun.lock web/smoke.js web/dist/index.html tests/public-surface.test.js; do
     [ -f "$ROOT/$p" ] || fail "missing required path: $ROOT/$p" "" 2
   done
   tree_state > "$WORK/before" 2> "$LOGS/contract.log" || fail "not a git checkout with a commit: $ROOT" "$LOGS/contract.log" 2
+}
+
+suites() { # <bun test args...>: the run must report passes and 0 fail
+  run "bun test --timeout 30000 failed" sealed bun test --timeout 30000 "$@"
+  { grep -Eq '^ *[1-9][0-9]* pass' "$LOG" && grep -Eq '^ *0 fail' "$LOG"; } || fail "bun test exited 0 without reporting passes and 0 fail" "$LOG"
+  note "$(grep -E '^ *[0-9]+ (pass|skip|fail)' "$LOG" | tr -s ' \n' ' ')"
+}
+
+unchanged() {
+  local p
+  STAGE=tree
+  tree_state > "$WORK/after" 2>&1
+  diff "$WORK/before" "$WORK/after" > "$LOGS/tree.log" || fail "the checkout changed during the run, so the result holds for no commit" "$LOGS/tree.log"
+  p=$(git_ status --porcelain | wc -l | tr -d ' ')
+  if [ "$p" = 0 ]; then note "$(git_ rev-parse HEAD) clean"; else note "$(git_ rev-parse HEAD) + $p uncommitted path(s): not evidence for that commit"; fi
+}
+
+# The full check: deps, two builds against the committed page, every suite, the browser smoke, an unchanged checkout.
+check() {
+  local p a b dist="$ROOT/web/dist/index.html"
+  contract
 
   STAGE=deps
   run "bun install --frozen-lockfile failed in web" install_deps
@@ -120,9 +144,7 @@ check() {
   note "2 builds and web/dist/index.html agree, sha1 $a"
 
   STAGE='test'
-  run "bun test --timeout 30000 failed" sealed bun test --timeout 30000 --parallel=8
-  { grep -Eq '^ *[1-9][0-9]* pass' "$LOG" && grep -Eq '^ *0 fail' "$LOG"; } || fail "bun test exited 0 without reporting passes and 0 fail" "$LOG"
-  note "$(grep -E '^ *[0-9]+ (pass|skip|fail)' "$LOG" | tr -s ' \n' ' ')"
+  suites --parallel=8
 
   STAGE=smoke
   run "bun web/smoke.js failed" sealed bun web/smoke.js
@@ -130,11 +152,15 @@ check() {
   [ -n "$p" ] || fail "smoke exited 0 without reporting its checks" "$LOG"
   note "$p"
 
-  STAGE=tree
-  tree_state > "$WORK/after" 2>&1
-  diff "$WORK/before" "$WORK/after" > "$LOGS/tree.log" || fail "the checkout changed during the run, so the result holds for no commit" "$LOGS/tree.log"
-  p=$(git_ status --porcelain | wc -l | tr -d ' ')
-  if [ "$p" = 0 ]; then note "$(git_ rev-parse HEAD) clean"; else note "$(git_ rev-parse HEAD) + $p uncommitted path(s): not evidence for that commit"; fi
+  unchanged
+}
+
+# The docs gate: a docs-only change cannot touch the page, the code or its tests, so no build, full suite or smoke.
+fast_check() {
+  contract
+  STAGE='test'
+  suites tests/public-surface.test.js
+  unchanged
 }
 
 # --- ship -----------------------------------------------------------------------------------------------------------
@@ -181,6 +207,25 @@ preflight() {
     git -C "$wt" status --porcelain > "$LOGS/preflight.log" 2>&1
     [ ! -s "$LOGS/preflight.log" ] || fail "uncommitted changes in the worktree of $BRANCH: $wt" "$LOGS/preflight.log" 2
   fi
+}
+
+# Before the merge, by main's own cli/policy.js: a branch cannot reclassify itself. With no --merge, the change is HEAD's
+# own commit (all of it on a root commit). Sets TIER; a critical tier goes on only with --ack-critical.
+classify() { (cd "$ROOT" && bun "$ROOT/cli/policy.js" "$@"); }
+policy() {
+  local base head why
+  STAGE=policy
+  if [ -n "$BRANCH" ]; then base=HEAD head="refs/heads/$BRANCH"
+  else base=$(git_ rev-parse -q --verify 'HEAD~1^{commit}' || git_ hash-object -t tree /dev/null) head=HEAD; fi
+  run "cli/policy.js could not classify the change" classify --base "$base" --head "$head"
+  TIER=$(sed -n 's/^tier //p' "$LOG")
+  case "$TIER" in docs | standard | critical) ;; *) fail "cli/policy.js named no tier (got: ${TIER:-nothing})" "$LOG" ;; esac
+  why=$(sed -n 's/^reason //p' "$LOG" | paste -sd ';' - | sed 's/;/; /g')
+  if [ "$TIER" = critical ] && [ -z "$ACK" ]; then
+    NEXT='next: have a human review the change, then rerun the same ship with --ack-critical.'
+    fail "critical change: $why. ship refuses it without --ack-critical" "" 2
+  fi
+  note "$TIER: $why$([ "$TIER" != critical ] || echo '; acknowledged by --ack-critical')"
 }
 
 merge() {
@@ -244,8 +289,9 @@ push() {
 
 ship() {
   preflight
+  policy
   [ -z "$BRANCH" ] || merge
-  check
+  if [ "$TIER" = docs ]; then fast_check; else check; fi
   MERGE_BASE=''
   STAGE=install; run "./install.sh failed" sh "$ROOT/install.sh"; note "install.sh done"
   STAGE=restart; run "launchctl kickstart -k $SERVICE failed" "$LAUNCHCTL" kickstart -k "gui/$(id -u)/$SERVICE"; note "$SERVICE"
@@ -256,7 +302,7 @@ ship() {
 
 main() {
   MODE=${1:-} STAGE=arguments SUMMARY='' WORK='' LOG='' LOCK='' GH_ORIG='' MERGE_BASE=''
-  BRANCH='' HEAD_SHA='' RETIRE='' PUSH='' MESSAGE=''
+  BRANCH='' HEAD_SHA='' RETIRE='' PUSH='' MESSAGE='' ACK='' TIER=''
   case "$MODE" in
     check | ship) shift ;;
     -h | --help) usage; exit 0 ;;
@@ -265,6 +311,7 @@ main() {
   while [ $# -gt 0 ]; do
     case "$MODE $1" in
       'ship --retire') RETIRE=1 ;;
+      'ship --ack-critical') ACK=1 ;;
       'ship --push') PUSH=1 ;;
       'ship --merge' | 'ship --head' | 'ship --message')
         case "${2:-}" in '' | --*) fail "$1 needs a value" "" 2 ;; esac

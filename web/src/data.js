@@ -4,13 +4,15 @@ import { SNOOZE_KEY, snoozeStore } from "./snooze.js";
 import { leadsOf } from "./rail.js";
 import { ORCH_FEED_LIMIT, ORCH_LIST_MS, ORCH_POLL_MS, orchKey, pendingOf, pickOrch, prunePending } from "./orch.js";
 import { cardWanted, doneNote } from "./leadcard.js";
+import { adoptMarks, blank, createHistory, fromServer, newId, promoteError, queuedCount, record, redo, toSave, undo } from "./outline-model.js";
 
 // /api/state is pushed (/api/state/stream); it is polled every POLL_MS only while no stream is live. A live one is still
 // checked every SAFETY_MS: a phone that changed networks can hold a dead stream that never reports an error.
 const POLL_MS = 3000, SAFETY_MS = 30_000;
 
-export async function api(path, body) {
-  const r = await fetch(path, body === undefined ? undefined : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+// keepalive: the request outlives the page (a save as the tab closes).
+export async function api(path, body, { keepalive = false } = {}) {
+  const r = await fetch(path, body === undefined ? undefined : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), keepalive });
   const j = await r.json().catch(() => ({ ok: false, error: "HTTP " + r.status }));
   // step: which step failed; kind: why a send was refused (runtime.js SEND_NOTE); sent: the terminal the text reached even so.
   if (!r.ok || j.ok === false) throw Object.assign(new Error(j.error || "HTTP " + r.status), { step: j.step, kind: j.kind ?? null, sent: j.sent ?? null });
@@ -428,4 +430,139 @@ export function copyText(text) {
   document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, text.length);
   const ok = document.execCommand("copy"); ta.remove();
   return ok ? Promise.resolve() : Promise.reject(new Error("execCommand copy refused"));
+}
+
+// The outlines (/api/outline*), one tree per workspace. createOutline(repo) follows repo() (the active workspace, "" for
+// none) and shows that repo's outline; every repo it has shown keeps its own store (tree, undo history, hoist, pending save),
+// so a switch away flushes the old repo's edits at once and a switch back finds them where they were.
+// tree(): the nodes on screen (null until the first read, or with no repo), never empty once read (one blank node to write
+// in). An edit lands at once and saves OUTLINE_SAVE_MS later (at once when the page hides); what a save, a handoff or a
+// refresh brings back only lends this tab the server's marks (queued, promoted, a sent node's text) while it holds unsaved
+// edits, so a background pull is never undone and a keystroke is never lost to a stale read.
+const OUTLINE_SAVE_MS = 350, OUTLINE_RETRY_MS = 3000;
+function outlineStore(repo) {
+  // seq: edits; saves: saves started. A read that raced either (or began while one was pending) is stale.
+  const live = { nodes: null };
+  let hist = createHistory(), dirty = false, seq = 0, saves = 0, timer = null, inflight = null;
+  const [tree, setTree] = createSignal(null), [state, setState] = createSignal("saved"), [error, setError] = createSignal(null), [hoist, setHoist] = createSignal(null);
+  const commit = () => setTree(live.nodes);
+  const busy = () => dirty || Boolean(inflight);
+  const mark = () => seq + ":" + saves;
+  // Never empty on screen: a blank node to write in (kept as long as the outline stays blank, so its focus holds).
+  const seed = (nodes, mine) => (nodes.length ? nodes : mine?.length && mine.every((n) => !n.text && !n.promoted) ? mine : [blank(newId(), 0)]);
+  const adopt = (server) => { const merged = adoptMarks(live.nodes ?? [], fromServer(server)); if (merged !== live.nodes) { live.nodes = merged; commit(); } };
+
+  let turn = 0, loading = null, again = false, readFailed = false;
+  const load = async () => {
+    const my = ++turn, before = busy() ? null : mark(), fresh = live.nodes === null;
+    const j = await api("/api/outline?repo=" + encodeURIComponent(repo));
+    if (my !== turn) return;
+    const server = fromServer(j.nodes), mine = live.nodes;
+    const quiet = !busy() && (fresh ? !mine : before === mark());
+    live.nodes = seed(!mine || quiet ? server : adoptMarks(mine, server), mine);
+    commit();
+    if (readFailed) { readFailed = false; setError(null); }
+  };
+  // One read at a time; asks that come meanwhile are one more read after it.
+  const refresh = () => {
+    if (loading) { again = true; return loading; }
+    loading = load().catch((err) => { readFailed = true; setError("Outline read failed · " + err.message); }).finally(() => { loading = null; if (again) { again = false; refresh(); } });
+    return loading;
+  };
+
+  const schedule = () => { dirty = true; clearTimeout(timer); timer = setTimeout(save, OUTLINE_SAVE_MS); setState("pending"); };
+  // One save at a time; resolves false when it failed (it retries by itself).
+  const save = async ({ keepalive = false } = {}) => {
+    clearTimeout(timer);
+    while (inflight) await inflight;
+    if (!dirty) return true;
+    dirty = false; saves++; setState("saving");
+    const p = (async () => {
+      try { adopt((await api("/api/outline/save", { repo, nodes: toSave(live.nodes ?? []) }, { keepalive })).nodes); return true; }
+      catch (err) { dirty = true; setError("Not saved · " + err.message); timer = setTimeout(save, OUTLINE_RETRY_MS); return false; }
+    })();
+    inflight = p;
+    const ok = await p;
+    inflight = null;
+    if (!ok) setState("error");
+    else if (!busy()) { setState("saved"); setError(null); }
+    return ok;
+  };
+  const put = (nodes) => { live.nodes = seed(nodes, null); seq++; commit(); schedule(); };
+
+  // An edit from outline-model.js ({nodes, focus} or null): one undo step (typing in one node coalesces by key).
+  const apply = (r, { key = null, before = null } = {}) => {
+    if (!r || live.nodes === null || r.nodes === live.nodes) return false;
+    hist = record(hist, { nodes: live.nodes, focus: before }, { key });
+    put(r.nodes);
+    return true;
+  };
+  const step = (fn) => (focus) => {
+    if (live.nodes === null) return null;
+    const u = fn(hist, { nodes: live.nodes, focus });
+    if (!u) return null;
+    hist = u.history; put(u.nodes);
+    return u.focus ?? { id: null };
+  };
+
+  // Hands a node of this outline to a Lead (to: its repo, this workspace's by default): mode now (send at once), queue (the
+  // idle pull sends it), cancel_queue. The outline is saved first, so the server has the node; the marks shown are the ones
+  // the server answers with (it alone sets them).
+  const promote = async (id, { repo: to = repo, includeAncestors = true, mode = "now" } = {}) => {
+    if (!(live.nodes ?? []).some((n) => n.id === id)) return { ok: false, error: "That item is gone" };
+    try {
+      dirty = true;
+      if (!(await save())) throw new Error(error() || "Not saved");
+      const j = await api("/api/outline/promote", { repo, nodeId: id, targetRepo: to, includeAncestors, mode });
+      adopt(j.nodes);
+      return { ok: true, ...j };
+    } catch (err) { return { ok: false, error: promoteError(err.message, to) }; }
+  };
+
+  return {
+    repo, tree, state, error, hoist, setHoist, refresh, apply, save, promote,
+    undo: step(undo), redo: step(redo),
+    nodes: () => live.nodes ?? [],
+    pending: busy,
+  };
+}
+
+export function createOutline(repo) {
+  const stores = new Map();
+  const storeOf = (r) => { if (!stores.has(r)) stores.set(r, outlineStore(r)); return stores.get(r); };
+  const [cur, setCur] = createSignal(null);
+  // A switch flushes what the repo being left still holds (its save outlives the switch and retries on its own) and reads
+  // the one being opened.
+  createEffect(() => repo() || "", (r) => {
+    const was = untrack(cur), next = r ? storeOf(r) : null;
+    if (next === was) return;
+    if (was?.pending()) was.save();
+    setCur(next);
+    next?.refresh();
+  });
+  // The page going away saves every store at once, on requests that outlive it.
+  onSettled(() => {
+    const away = () => { for (const s of stores.values()) if (s.pending()) s.save({ keepalive: true }); };
+    const hide = () => { if (document.hidden) away(); };
+    document.addEventListener("visibilitychange", hide);
+    addEventListener("pagehide", away);
+    return () => { document.removeEventListener("visibilitychange", hide); removeEventListener("pagehide", away); };
+  });
+  const on = (fn, fallback) => (...a) => { const s = cur(); return s ? fn(s, ...a) : fallback; };
+  return {
+    repo: () => cur()?.repo ?? "",
+    tree: () => cur()?.tree() ?? null,
+    state: () => cur()?.state() ?? "saved",
+    error: () => cur()?.error() ?? null,
+    hoist: () => cur()?.hoist() ?? null,
+    setHoist: on((s, id) => s.setHoist(id)),
+    refresh: on((s) => s.refresh(), Promise.resolve()),
+    apply: on((s, r, o) => s.apply(r, o), false),
+    save: on((s, o) => s.save(o), Promise.resolve(true)),
+    promote: on((s, id, o) => s.promote(id, o), Promise.resolve({ ok: false, error: "No workspace" })),
+    undo: on((s, f) => s.undo(f), null),
+    redo: on((s, f) => s.redo(f), null),
+    nodes: () => cur()?.nodes() ?? [],
+    queued: createMemo(() => queuedCount(cur()?.tree() ?? [])),
+  };
 }

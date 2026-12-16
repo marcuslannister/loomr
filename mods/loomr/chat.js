@@ -11,12 +11,12 @@ import { now, record, flush, loadTiming } from "./timing.js";
 import * as sidecar from "./sidecar.js";
 import { emptyFeed, applyFeed, applyOlder, olderFrom, newerFrom, applyNewer, closeWindow, liveRows } from "./feedstate.js";
 import { FindBar } from "./findbar.js";
-import { GUTTER, columnWidth, rowHeight, roughHeight, textY, pictureBox } from "./estimate.js";
+import { GUTTER, columnWidth, rowHeight, roughHeight, textY, textBox, pictureBox } from "./estimate.js";
 import { PictureLoader, showsPictures, stripLayout, stripHit, drawable } from "./pictures.js";
 import { ROW_PAD_Y, BUBBLE_PAD_X, BUBBLE_PAD_Y, BUBBLE_GAP, IMAGES_FS, bubbleWidth, bubbleTextWidth, CHIP_H, CHIP_PAD_Y, CHIP_GAP, OPEN_INDENT,
   CALL_H, SEP_H, FOOTER_H, STATUS_H, CARD_ROW_H, OTHER_H, PIC_W, PIC_MAX } from "./metrics.js";
 import { Composer } from "./composer.js";
-import { markdownView, codeBlockAt } from "./mdblocks.js";
+import { markdownView, codeBlockAt, codeBoxes, copyPlace, COPY_W, COPY_H } from "./mdblocks.js";
 import { textScale } from "./config.js";
 import { openMenu, takeOpenPicture, takeChatQuote } from "./menu.js";
 import { Cards, wanted } from "./cards.js";
@@ -30,12 +30,16 @@ import { pureOn, sideHidden, sideButton } from "./loomr.js";
 const PART2 = "~part2";
 
 export const POLL_MS = 2000;
+// A read not answered in this long no longer holds the next one (poll), as an ask in resources.js (BUSY_MS): the task
+// that waits on it can be dropped, or its exec never answered, and then its `finally` never runs.
+export const READ_MS = 15000;
 const CHECK_MS = 400;
 // Older rows load by themselves while all rows fit on screen (with FILL_PX to spare), at most AUTO_OLDER
 // times a chat is opened: a log whose last 2 MB is only tool output can hold no rows for a long way back.
 const AUTO_OLDER = 5, FILL_PX = 400;
 const JUMP_WAIT_MS = 15000;   // Show in chat: a click this recent is for a chat made after it; the chat waits this long for its log
 const QUOTE = 20, QUOTE_UP = 12;   // the hover Quote button, and how far above its row's bottom edge it starts (in the gap under the text)
+export const COPIED_MS = 1500;   // how long a code box's Copy button says "Copied"
 const FIND_KEY_MS = 80;   // how often the find keys (⌘F, ⌘G) are looked for
 const JUMP_PAGES = 32;   // Show in chat reads back at most this many 2 MB pages (Resources reads 64 MB)
 // A render counts row heights (estimate.js) for at most this long, the newest rows first; the rest get a quick tall
@@ -101,7 +105,7 @@ export class ChatView {
     this.counted = 0;             // rows items counted
     this.settling = false;        // a frame is asked for to count them
     this.split = null;            // { id, cut }: a row drawn as two list items, cut `cut` px from its top (reveal)
-    this.busy = false;
+    this.busy = 0;               // when the read now out started (0: none): poll
     this.lastPoll = 0;
     this.composer = new Composer(cx);
     this.composer.seen = (address) => { const f = this.feeds.get(address); return f ? { agent: f.agent ?? null, path: f.path ?? null } : null; };
@@ -113,6 +117,9 @@ export class ChatView {
     this.drawn = { items: [], tops: [] };   // the list's items as last drawn and where each starts
     this.over = null;    // { id, off }: the message under the pointer that can be quoted, and the scroll it was found at
     this.quoteAt = null; // { x, y }: where its Quote button is drawn, against the list's box
+    this.code = null;    // { id, n, off }: the code box under the pointer (its row, its place among the row's boxes)
+    this.copied = null;  // { id, n }: the code box just copied
+    this.boxes = new WeakMap(); // row → { w, open, k, zoom, list }: its code boxes (codeBoxesOf)
     this.appear = new Appear();
     this.cards = new Cards(cx);
     this.helper = new HelperUI();
@@ -125,7 +132,9 @@ export class ChatView {
     // A jump from before this copy started is done, unless it is recent: Show in chat from another screen makes the chat after the click.
     const j = shared(KEY_JUMP);
     this.jumped = j?.at && Date.now() - j.at < JUMP_WAIT_MS ? null : j?.at ?? null;
-    if (viewOnScreen("chat") !== false && windowUp()) cx.spawn((cx) => this.poll(cx));
+    // The first read on the host's next turn: an exec asked while a layout switch sets this copy up is never
+    // answered, neither resolved nor rejected (Herdr 0.1.21, main -> loomr), and the chat stayed on "Loading…".
+    if (viewOnScreen("chat") !== false && windowUp()) cx.timer.after(0, (cx) => this.poll(cx));
     cx.timer.every(CHECK_MS, (cx) => this.tick(cx));
     cx.timer.every(FIND_KEY_MS, (cx) => this.findBar.keys(cx));
     cx.spawn(async () => { if (await loadTiming()) cx.timer.every(1000, () => flush()); });
@@ -163,7 +172,7 @@ export class ChatView {
     const f = address ? this.feeds.get(address) : null;
     if (f) closeWindow(f);
     this.findBar?.drop();
-    this.split = null; this.over = null;
+    this.split = null; this.over = null; this.code = null; this.copied = null;
     this.follow = true; this.open = new Set(); this.autoOlder = 0; this.pendingJump = null;
     this.toNewest();
   }
@@ -218,7 +227,7 @@ export class ChatView {
   tick(cx) {
     const a = currentAgent()?.address ?? null;
     if (a !== this.address) { this.switchTo(a); this.lastPoll = 0; cx.notify(); }
-    if (this.over && this.over.off !== this.scrollY()) this.setOver(null, cx);   // scrolled without a wheel
+    if ([this.over, this.code].some((h) => h && h.off !== this.scrollY())) this.clearHover(cx);   // scrolled without a wheel
     // Where the chat is: in a layout that holds it, its block says (state.js viewOnScreen); else the screen
     // this mod picked. Not on screen, or the window down: the helper is asked nothing.
     const placed = viewOnScreen("chat"), up = windowUp();
@@ -333,15 +342,18 @@ export class ChatView {
   // The row at the top of the list now (its id), or null.
   firstRow() { return this.shownRows()[this.rowAt(this.rangeStart ?? 0)]?.id ?? null; }
 
-  // One `feed` for the shown agent. Notifies only when rows or the error changed.
+  // One `feed` for the shown agent. Notifies only when rows or the error changed. One read at a time; one out for
+  // READ_MS no longer counts, and its answer, if it comes after all, is dropped: it would write older rows over newer.
   async poll(cx) {
     const f = this.feed();
-    if (!f || this.busy) return;
-    this.busy = true; this.lastPoll = Date.now();
+    if (!f || (this.busy && Date.now() - this.busy < READ_MS)) return;
+    const mine = Date.now();
+    this.busy = mine; this.lastPoll = mine;
     const way = this.wayIn;
     try {
       const t0 = now();
       const answer = await sidecar.feed(f.address, f.cursor, this.hasPicture !== undefined && !machineOf(f.address) ? this.hasPicture : await this.picturesOn(f));
+      if (this.busy !== mine) return;
       const t1 = now();
       const path = f.path;
       // The log of the same AGY process was not found this once: what is shown stays, the next poll reads on.
@@ -354,7 +366,7 @@ export class ChatView {
         if (this.follow) this.toNewest();
         cx.notify();
       }
-    } finally { this.busy = false; }
+    } finally { if (this.busy === mine) this.busy = 0; }
   }
 
   // ↓ or Back to newest: the end of the chat (a jump window closed).
@@ -541,10 +553,8 @@ export class ChatView {
     const pic = hit?.i != null ? { label: "Open picture", act: "open-picture", args: { log: this.feed()?.path, pic: drawable(row.pics)[hit.i] } } : null;
     if (!(row.k === "assistant" || row.k === "user")) return pic ? openMenu([pic]) : null;
     const items = pic ? [pic] : [];
-    const w = this.colWidth();
-    const at = typeof y0 !== "number" ? null : row.k === "assistant" ? { y: y0 - ROW_PAD_Y, w }
-      : row.from == null ? { y: y0 - ROW_PAD_Y - BUBBLE_PAD_Y, w: bubbleTextWidth(w) } : null;
-    const code = at ? codeBlockAt(row.text || "", at.w, at.y, textScale(), appZoom()) : null;
+    const at = textBox(row, this.colWidth(), this.open.has(row.id));
+    const code = at && typeof y0 === "number" ? codeBlockAt(row.text || "", at.w, y0 - at.y, textScale(), appZoom()) : null;
     if (code !== null) items.push({ label: "Copy code", act: "copy", args: { text: code } });
     items.push({ label: "Copy message", act: "copy", args: { text: row.text || "" } });
     // Quote: a short pointer to this message (its first words and time) on the composer, never the message itself.
@@ -582,21 +592,31 @@ export class ChatView {
     cx.notify();
   }
 
-  // The message at `y` px in the list's box, when it can be quoted: the user's own or the agent's, with words to point at.
-  quotableAt(y) {
+  clearHover(cx) { this.setOver(null, cx); this.setCode(null, cx); }
+
+  // The list item at `y` px in the list's box: { row, top }, the row's top in the list's content px (a split row's
+  // second part starts above its item); null past the last row.
+  itemUnder(y) {
     const { items, tops } = this.drawn, at = y + this.scrollY();
     let lo = 0, hi = items.length;
     while (lo < hi) { const mid = (lo + hi) >> 1; if (tops[mid] <= at) lo = mid + 1; else hi = mid; }
-    const it = items[lo - 1], row = it?.row;
-    if (!row || at >= tops[lo - 1] + it.h) return null;
+    const it = items[lo - 1];
+    return it && at < tops[lo - 1] + it.h ? { row: it.row, top: tops[lo - 1] - it.top } : null;
+  }
+
+  // The message at `y` px in the list's box, when it can be quoted: the user's own or the agent's, with words to point at.
+  quotableAt(y) {
+    const row = this.itemUnder(y)?.row;
+    if (!row) return null;
     if (row.id === this.over?.id) return row.id;
     return (row.k === "assistant" || (row.k === "user" && row.from == null)) && rowQuote(row).anchor ? row.id : null;
   }
 
   hoverRow(e, cx) {
     const p = e?.local_position, z = appZoom(), b = this.quoteAt;
-    if (!p || e.pressed_button) return this.setOver(null, cx);
+    if (!p || e.pressed_button) return this.clearHover(cx);
     const x = p.x / z, y = p.y / z;
+    this.setCode(this.codeUnder(x, y), cx);
     // On the button, which reaches into the next row: still its own message.
     if (this.over && b && x >= b.x && x < b.x + QUOTE && y >= b.y && y < b.y + QUOTE) return;
     this.setOver(this.quotableAt(y), cx);
@@ -624,6 +644,61 @@ export class ChatView {
       .bg(t.background).text_color(t.dim).tooltip("Quote").hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => this.quoteRow(id, cx))
       .child(svg(icon("quote")).size(12));
+  }
+
+  // Copy on a code box. As with Quote, a list row holds no handler, so the one button is drawn over the list, at the
+  // box's top right corner; its place comes from the estimate (codeBoxes), as the right-click "Copy code" does.
+  // A row's code boxes against its content box in the reading column: { left, right, top, bottom, text }.
+  codeBoxesOf(row) {
+    const w = this.colWidth(), open = this.open.has(row.id), k = textScale(), zoom = appZoom();
+    const c = this.boxes.get(row);
+    if (c && c.w === w && c.open === open && c.k === k && c.zoom === zoom) return c.list;
+    const at = textBox(row, w, open);
+    const list = at ? codeBoxes(row.text, at.w, k, zoom)
+      .map((b) => ({ left: at.x, right: at.x + at.w, top: at.y + b.top, bottom: at.y + b.bottom, text: b.text })) : [];
+    this.boxes.set(row, { w, open, k, zoom, list });
+    return list;
+  }
+
+  // The code box at (x, y) px in the list's box: { id, n }, or null.
+  codeUnder(x, y) {
+    const it = this.itemUnder(y);
+    if (!it) return null;
+    const cx = x - this.columnPad(), cy = y + this.scrollY() - it.top;
+    const n = this.codeBoxesOf(it.row).findIndex((b) => cx >= b.left && cx <= b.right && cy >= b.top && cy <= b.bottom);
+    return n < 0 ? null : { id: it.row.id, n };
+  }
+
+  setCode(at, cx) {
+    const off = this.scrollY(), c = this.code;
+    if (!at ? !c : c?.id === at.id && c.n === at.n && c.off === off) return;
+    this.code = at && { ...at, off };
+    cx.notify();
+  }
+
+  copyCode(at, text, cx) {
+    cx.write_to_clipboard?.(text);
+    const mark = this.copied = { id: at.id, n: at.n };
+    cx.timer.after(COPIED_MS, (cx) => { if (this.copied === mark) { this.copied = null; cx.notify(); } });
+    cx.notify();
+  }
+
+  copyButton(t) {
+    const at = this.code, off = this.scrollY();
+    if (!at || at.off !== off) return null;
+    const { items, tops } = this.drawn, i = items.findIndex((it) => it.row.id === at.id);
+    const box = i < 0 ? null : this.codeBoxesOf(items[i].row)[at.n];
+    if (!box) return null;
+    const top = tops[i] - items[i].top, pad = this.columnPad(), seen = this.scroll.viewport_size?.()?.height;
+    const p = copyPlace({ left: pad + box.left, right: pad + box.right, top: top + box.top, bottom: top + box.bottom }, off, seen > 0 ? seen : Infinity);
+    if (!p) return null;
+    const done = this.copied?.id === at.id && this.copied.n === at.n;
+    return h_flex().id(`copy-code-${at.id}-${at.n}`).absolute().left(p.x).top(p.y).w(COPY_W).h(COPY_H).gap(5)
+      .items_center().justify_center().rounded(7).bg(t.background).border(1).border_color(t.border)
+      .text_size(11.5).text_color(done ? t.foreground : t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => this.copyCode(at, box.text, cx))
+      .child(svg(icon(done ? "check" : "copy")).size(12).flex_none())
+      .child(done ? "Copied" : "Copy");
   }
 
   // A failed `feed` in words people can act on; the sidecar's own message small below.
@@ -658,12 +733,12 @@ export class ChatView {
     this.drawn = { items, tops };
     const box = v_flex().id("chat-rows").relative().flex_1().min_h(0)
       .on_mouse_move((e, cx) => this.hoverRow(e, cx))
-      .on_hover((on, cx) => { if (!on) this.setOver(null, cx); })
+      .on_hover((on, cx) => { if (!on) this.clearHover(cx); })
       // A press, for the click's hit test (on_item_click names the row only). No stop: text stays selectable.
       .on_mouse_down("left", (e) => { const p = e?.local_position, z = appZoom(); this.press = p ? { x: p.x / z, y: p.y / z, at: Date.now() } : null; })
       .on_scroll_wheel((e, cx) => {
         const up = e?.delta?.y > 0;
-        this.setOver(null, cx);
+        this.clearHover(cx);
         if (this.follow && up) { this.follow = false; cx.notify(); }
         // Older rows load only when you scroll up while the first row is on screen.
         if (up && this.topSeen && olderFrom(f) !== null) this.wantOlder = true;
@@ -687,6 +762,8 @@ export class ChatView {
       .child(Scrollbar.vertical("chat").absolute().inset_0());
     const quote = this.quoteButton(t);
     if (quote) box.child(quote);
+    const copy = this.copyButton(t);
+    if (copy) box.child(copy);
     // A round ↓ that fades in while you read older messages and out when you are back at the end.
     if (n) {
       box.child(h_flex().absolute().bottom(12).left(0).right(0).justify_center()

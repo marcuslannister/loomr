@@ -498,6 +498,16 @@ export function pictureBox(row, width, open = false, k = 1, zoom = 1) {
   return null;
 }
 
+// Where a row's markdown is drawn, against the row's content box `width` wide: { x, y, w }, or null for a row that
+// draws none. A user's text sits in the bubble at the right; a note from another agent shows it only while open.
+export function textBox(row, width, open = false) {
+  if (row.k === "assistant") return { x: 0, y: ROW_PAD_Y, w: width };
+  if (row.k !== "user") return null;
+  if (row.from != null) return open ? { x: OPEN_INDENT, y: CHIP_PAD_Y + CHIP_H + CHIP_GAP, w: width - OPEN_INDENT } : null;
+  const w = bubbleTextWidth(width);
+  return { x: width - BUBBLE_PAD_X - w, y: ROW_PAD_Y + BUBBLE_PAD_Y, w };
+}
+
 // The height of a row. `open`: its tool chip shows the calls, or its note from another agent the whole text.
 // The sizes are the drawing's (metrics.js).
 export function rowHeight(row, width, open = false, k = 1, zoom = 1) {

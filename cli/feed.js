@@ -13,6 +13,7 @@ export const KINDS = ["intent", "dispatch", "progress", "evidence", "decision", 
 export const RETIRE_KINDS = ["withdraw", "supersede"];
 export const BLOCKED_KINDS = ["needs_input", "awaiting_approval"];
 export const FIELDS = ["id", "ts", "thread", "parent_thread", "needs", "repo", "author", "role", "terminal", "kind", "blocked_kind", "idempotency_key", "title", "body", "body_ref", "evidence", "assignee", "successor", "options"];
+// dead_ends (failed paths, for reply events) is the one optional key: present only on events that record some.
 export const INLINE_BYTES = 1024, BRIEF_BYTES = 3072, SHOW_TAIL = 3, IDLE_MS = 3600e3;
 export const BRIEF_HINT = "L1: loomr show <T> --since <cursor> · L2: loomr body <event_id>";
 export const DEFAULT_FILE = process.env.HOME + "/loomr/.state/feed-v2.jsonl";
@@ -21,9 +22,9 @@ const ROLE_SET = new Set(ROLES), KIND_SET = new Set(KINDS), RETIRE_SET = new Set
 // Only these answer a blocked question; progress (a note), evidence and intent leave it in the Inbox. A passing verify of the
 // evidence head written after the blocked also clears it (finalizeFold).
 const UNBLOCK_SET = new Set(["reply", "decision", "dispatch", "withdraw", "supersede"]);
-const FIELD_SET = new Set(FIELDS);
+const FIELD_SET = new Set([...FIELDS, "dead_ends"]);
 const ISO_FAST = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,6})?Z$/;
-const SHA64 = /^[0-9a-f]{64}$/, LINK = /https?:\/\/[^\s"'<>()[\]{}，。、；！？]+/i;
+const SHA64 = /^[0-9a-f]{64}$/, LINK = /https?:\/\/[^\s"'<>()[\]{}\uff0c\u3002\u3001\uff1b\uff01\uff1f]+/i;
 const dirname = (p) => p.slice(0, p.lastIndexOf("/")) || "/";
 
 export class Exit extends Error { constructor(code, message, usage = false) { super(message); this.exit = code; this.usage = usage; } }
@@ -75,6 +76,7 @@ export function checkEvent(e) {
     for (const o of e.options) { checkKeys(o, OPT_REQ, null, msg); if (!isText(o.label) || typeof o.recommended !== "boolean" || (o.recommended && ++recs > 1)) fail(msg); }
     if (e.kind !== "blocked") fail("options are set on blocked events only");
   }
+  if (e.dead_ends !== undefined && (!Array.isArray(e.dead_ends) || !e.dead_ends.length || !e.dead_ends.every(isText))) fail("dead_ends must be a non-empty string[] when set");
   if ((e.kind === "supersede") !== isText(e.successor)) fail("successor is set on supersede events and only there");
   if (e.evidence !== null) {
     checkKeys(e.evidence, EV_REQ, EV_OPT, "evidence keys must be exactly cmd, exit, head, summary, and an optional url");
@@ -95,6 +97,7 @@ export function makeEvent(input, now = Date.now()) {
   const extra = Object.keys(input).filter((k) => !FIELD_SET.has(k));
   if (extra.length) fail("unknown fields: " + extra.join(", "));
   const event = Object.fromEntries(FIELDS.map((k) => [k, input[k] ?? (k === "needs" ? [] : null)]));
+  if (input.dead_ends != null) event.dead_ends = input.dead_ends;
   event.id ??= newEventId(now); event.ts ??= new Date(now).toISOString();
   return checkEvent(event);
 }
@@ -171,12 +174,12 @@ export async function fullBody(file, e) {
 }
 
 let libc;
-async function lockExclusive(fd) {
+export async function lockExclusive(fd) {
   if (!libc) {
     const { dlopen, FFIType } = await import("bun:ffi");
     libc = dlopen(process.platform === "darwin" ? "libc.dylib" : "libc.so.6", { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } });
   }
-  if (libc.symbols.flock(fd, 2) !== 0) fail("flock failed on the feed log");
+  if (libc.symbols.flock(fd, 2) !== 0) fail("flock failed");
 }
 export async function appendEvent(path, idempotencyKey, build) {
   mkdirSync(dirname(path), { recursive: true });
@@ -209,7 +212,7 @@ export function artifactOf(e) {
 const blankThread = (thread, e) => ({
   thread, status: "OPEN", repo: e.repo, title: null, parent_thread: null, needs: [], needs_open: [], children: [],
   author: e.author, created: e.ts, updated: e.ts, events: 0, terminal: null, runtime: null, worker: null, worktree: null, dispatcher_terminal: null,
-  blocked_kind: null, blocked_reason: null, blocked_options: null, blocked_at: null, dispatched_at: null, delivered_at: null, terminal_status: null, evidence_head: null, verified: false, verify: null, retired: null, needs_retired: {}, artifacts: [],
+  blocked_kind: null, blocked_reason: null, blocked_options: null, blocked_at: null, dispatched_at: null, delivered_at: null, terminal_status: null, evidence_head: null, verified: false, verify: null, retired: null, needs_retired: {}, artifacts: [], dead_ends: [],
 });
 
 function foldOne(state, e) {
@@ -236,6 +239,7 @@ function foldOne(state, e) {
     if (k === "evidence" && e.role === "worker") t.delivered_at = e.ts;
     else if (k === "dispatch" || (k === "reply" && e.role === "human")) t.delivered_at = null;
   }
+  for (const text of e.dead_ends ?? []) if (!t.dead_ends.some((d) => d.text === text)) t.dead_ends = [...t.dead_ends, { id: e.id, ts: e.ts, author: e.author, text }];
   if (e.evidence) {
     if (e.evidence.head && e.repo === t.repo) t.evidence_head = e.evidence.head;
     const pin = artifactOf(e); if (pin) t.artifacts = pinArtifacts([pin, ...t.artifacts]);
@@ -296,7 +300,7 @@ const cloneSnaps = (base) => {
   SNAP_META.set(out, { stamped: false });
   return out;
 };
-const isTrivialDelta = (state, e) => (e.kind === "progress" || e.kind === "reply" || e.kind === "decision") && !e.evidence && state.threads.has(e.thread) && !state.threads.get(e.thread).blocked_kind;
+const isTrivialDelta = (state, e) => (e.kind === "progress" || e.kind === "reply" || e.kind === "decision") && !e.evidence && !e.dead_ends && state.threads.has(e.thread) && !state.threads.get(e.thread).blocked_kind;
 
 export function foldThreads(events) {
   const cached = FOLD_CACHE.get(events);
@@ -453,6 +457,7 @@ export function formatShow({ thread: t, events, cursor }, { since = null, now = 
     [t.thread, t.status, t.repo, t.parent_thread && "^" + t.parent_thread, needsTag(t), t.children.length && "children:" + t.children.join(","), verifyTag(t.verify), relTime(t.updated, now)].filter(Boolean).join(" "),
     "# " + (t.title ?? "(no intent)"),
   ];
+  if (t.dead_ends.length) lines.push("Dead ends:", ...t.dead_ends.map((d) => "- " + (full ? oneLine(d.text) : clip(d.text, 200)) + " (" + d.author + " " + d.id + ")"));
   let cut = 0, hiddenBytes = 0;
   events.forEach((e, i) => {
     lines.push([e.id, relTime(e.ts, now), `[${shownRole(e.role)}/${e.kind}]`, e.author + (e.terminal ? "@" + e.terminal : ""), e.blocked_kind, e.assignee && "→ " + e.assignee.worker + (e.assignee.terminal ? "@" + e.assignee.terminal : ""), e.successor && "→ " + e.successor, e.kind === "reparent" && "→ ^" + (e.parent_thread ?? "none")].filter(Boolean).join(" "));
@@ -485,16 +490,18 @@ const USAGE = [
   "loomr config [--json] | config set lead.agent|lead.model|worker.agent|worker.model|decision.provider|decision.light_model|decision.heavy_model <value>   show which agent and model the lead and the workers get and where each comes from, or save one (\"\" clears it). Order: --agent/--model, env, config file, first agent CLI on PATH (lead: agy, claude, codex, pi; worker: claude, codex, agy, pi); another vendor's model is refused, except on pi. Optional decision model (off by default, needs its API key): with both tiers set, post|dispatch --launch without --model asks it light or heavy and takes that tier's model; any failure keeps the usual model",
   "loomr post --repo <r> --title <t> [--thread <id>] [--parent <t>] [--needs <a,b>] [--body <t>|-] [--launch --model <m> ...]",
   "loomr dispatch <t> (--worker <w> --terminal <id> --accept <t>|- | --launch --model <m> [--repo-dir <d>] [--agent claude|agy|codex|pi] [--cmd <c>]) [--runtime auto|hc|rex] [--force]",
-  "loomr reply <t> --kind progress|evidence|decision|blocked|reply [--role worker|lead|human] [--blocked-kind needs_input|awaiting_approval] [--option <a> ... [--recommend <a>]] [--cmd <c> --exit <n> --head <h> | --file <p>] [--summary <s>] [--url <u>] <text>|-",
-  "loomr verify --repo <r> --head <h> (--cmd <c> --exit <n> | --file <p>) [--summary <s>] [--retire]",
+  "loomr reply <t> --kind progress|evidence|decision|blocked|reply [--role worker|lead|human] [--blocked-kind needs_input|awaiting_approval] [--option <a> ... [--recommend <a>]] [--cmd <c> --exit <n> --head <h> | --file <p>] [--summary <s>] [--url <u>] [--dead-end <tried X; failed because Y> ...] <text>|-   --dead-end records a failed path (not with --kind reply): show lists them all, --launch hands the worker the last 5",
+  "loomr verify --repo <r> --head <h> (--cmd <c> --exit <n> | --file <p>) [--summary <s>] [--retire] [--json]   a passing verify also runs the ratchet on the threads it verifies and prints one line for each that struck (--json: ratchet[])",
+  "loomr ratchet <t> [--files <a,b>] [--repo-dir <d>] [--json]   2-strike detector: a dead end, 2+ evidence heads or 2+ lead rejections on the thread, or one of its changed files (--files, else its evidence head's diff in --repo-dir) fixed 3+ times in 14 days (git log of --repo-dir, and fix threads); prints the verdict and, when it strikes, a worker brief to lock the pitfall into a red-before-green test",
   "loomr withdraw|supersede|reparent <t> [--by <t>|--parent <t>|none] [<reason>|-] | retire [<t>|--all] [--dry-run] [--force] | prune [--repo <r>] [--older-than 48h] [--dry-run]",
   "loomr decide --input <text>|- (--q <question> [--choice <a,b,...>|--score <low,...,high>] ... | --questions-json <json>|-) [--json]   ask the optional decision model closed questions; with none configured, or on any failure, it prints a fallback (exit 0, --json: {ok: false, fallback: true, reason}) and you decide yourself",
+  "loomr outline [read] [--repo <r>] [--json] | outline add <text>|- [--repo <r>] [--queue] [--json]   one outline per workspace, <feed dir>/outlines/<repo>.md (--repo defaults to the current git repo, a worktree's own repo, else the cwd's name); add appends a draft line, --queue marks it for the idle pull: serve hands it to the repo's lead once the repo has no BLOCKED thread, no working worker and an idle lead. Only that delivery strikes a line through (sent)",
   "loomr send <terminal> [--runtime auto|hc|rex] [--raw] <text>|- | serve [--host 127.0.0.1] [--port 4200] | guard [on|off|status|install|uninstall [--dry-run]|check [--agent agy|codex]|stop|brief]",
   "env: FEED_FILE, FEED_AUTHOR, FEED_TERMINAL, FEED_LIVE, REX_BIN, LOOM_NO_NOTIFY=1, LOOMR_LEAD_AGENT, LOOMR_LEAD_MODEL, LOOMR_WORKER_AGENT, LOOMR_WORKER_MODEL, LOOMR_CONFIG (config file, ~/.config/loomr/config.json), LOOMR_DECISION_PROVIDER (gemini-decision-2|off), GEMINI_API_KEY, GEMINI_BASE_URL",
 ].join("\n");
 
-const FLAGS = new Set(["json", "force", "help", "full", "all", "launch", "dry-run", "retire", "ready", "stale", "raw", "print-cmd"]);
-const VALUES = new Set(["repo", "filter", "since", "title", "thread", "parent", "needs", "role", "idempotency-key", "body", "worker", "terminal", "accept", "runtime", "kind", "blocked-kind", "cmd", "exit", "head", "summary", "file", "by", "repo-dir", "agent", "model", "limit", "option", "recommend", "session", "settings", "host", "port", "url", "older-than", "cwd", "dir", "name"]);
+const FLAGS = new Set(["json", "force", "help", "full", "all", "launch", "dry-run", "retire", "ready", "stale", "raw", "print-cmd", "queue"]);
+const VALUES = new Set(["repo", "filter", "since", "title", "thread", "parent", "needs", "role", "idempotency-key", "body", "worker", "terminal", "accept", "runtime", "kind", "blocked-kind", "cmd", "exit", "head", "summary", "file", "by", "repo-dir", "agent", "model", "limit", "option", "recommend", "dead-end", "session", "settings", "host", "port", "url", "older-than", "cwd", "dir", "name", "files"]);
 export function parseArgv(args) {
   const values = {}, positionals = [];
   for (let i = 0; i < args.length; i++) {
@@ -506,7 +513,7 @@ export function parseArgv(args) {
     else if (VALUES.has(name)) {
       if (eq < 0 && i + 1 >= args.length) usage("--" + name + " needs a value");
       const val = eq < 0 ? args[++i] : arg.slice(eq + 1);
-      if (name === "option") (values.option ??= []).push(val); else values[name] = val;
+      if (name === "option" || name === "dead-end") (values[name] ??= []).push(val); else values[name] = val;
     } else usage("unknown option: " + arg);
   }
   return { values, positionals };
@@ -539,6 +546,13 @@ function optionsFrom(v) {
   if (new Set(labels).size !== labels.length) usage("--option labels must differ");
   if (rec !== undefined && !labels.includes(rec)) usage("--recommend must repeat one of the --option labels");
   return labels.map((label) => ({ label, recommended: label === rec }));
+}
+function deadEndsFrom(v) {
+  if (v["dead-end"] === undefined) return null;
+  if (v.kind === "reply") usage("--dead-end goes with --kind progress|evidence|decision|blocked");
+  const texts = v["dead-end"].map((s) => s.trim());
+  if (texts.some((s) => !s)) usage("--dead-end needs a non-empty text");
+  return [...new Set(texts)];
 }
 async function evidenceFrom(v) {
   if (v.url !== undefined && v.kind !== "evidence") usage("--url goes with reply --kind evidence only");
@@ -705,7 +719,7 @@ export async function run(argv, deps = {}) {
     const done = await write(async (events) => {
       const t = await claimable(events, threadId), worker = v.worker ?? `${agent}-${slugOf(t.thread)}`;
       const tree = await ensureWorktree(repo, t.thread).catch((e) => { throw new Exit(1, e.message); });
-      const argv = ["env", "FEED_FILE=" + resolve(file), "FEED_THREAD=" + t.thread, "FEED_AUTHOR=" + worker, ...(v.cmd ? ["sh", "-c", v.cmd] : AGENTS[agent](model, firstPrompt(t.thread, body, relatedThreads(t, foldThreads(events))), tree.worktree))];
+      const argv = ["env", "FEED_FILE=" + resolve(file), "FEED_THREAD=" + t.thread, "FEED_AUTHOR=" + worker, ...(v.cmd ? ["sh", "-c", v.cmd] : AGENTS[agent](model, firstPrompt(t.thread, body, relatedThreads(t, foldThreads(events)), t.dead_ends), tree.worktree))];
       started = await makeRuntime(runtime, { env, exec }).launch({ cwd: tree.worktree, argv, label: t.thread, name: nameOf(t.thread), parent: env.HC_TERMINAL_ID || null });
       if (!started.ok) { await dropWorktree(repo, tree); throw new Exit(1, `launch on ${runtime} failed: ${started.note}`); }
       started.worktree = tree.worktree;
@@ -723,6 +737,17 @@ export async function run(argv, deps = {}) {
     if (t.terminal && wasRawSent(file, t.terminal, text)) return `already sent to ${t.terminal}, no need to relay`;
     const up = t.terminal && (t.runtime === rt.name ? live : await makeRuntime(t.runtime, { env, exec }).liveStatus()).has(t.terminal);
     return up ? `recorded only, not sent to ${t.terminal}` : "recorded only, no live worker";
+  };
+  // Best effort and never fatal: a verify keeps its exit code whatever the ratchet does. Git history comes from the cwd
+  // only when the cwd is the verified repo.
+  const ratchetsOf = async (named, snapshots, events) => {
+    if (!named.length) return [];
+    try {
+      const [{ inspectRatchet, ratchetNotice }, { cwdRepo }] = await Promise.all([import("./ratchet.js"), import("./outline.js")]);
+      const cwd = deps.cwd ?? process.cwd(), dir = (await cwdRepo(cwd, exec)) === v.repo ? cwd : null;
+      const all = await Promise.all(named.map(async (t) => ({ thread: t.thread, ...(await inspectRatchet({ thread: t, snapshots, events, dir, exec, now })) })));
+      return all.filter((r) => r.trigger).map((r) => ({ ...r, notice: ratchetNotice(r.thread, r) }));
+    } catch { return []; }
   };
   const signed = (ev, done) => { if (v.file !== undefined && ev.exit) throw new Exit(1, `${ev.summary}, not ${ev.head} (${v.file}); recorded ${done.out.trim()}`); return done; };
 
@@ -803,10 +828,10 @@ export async function run(argv, deps = {}) {
   if (command === "reply") {
     if (!REPLY_KINDS.includes(v.kind)) usage("reply needs --kind " + REPLY_KINDS.join("|"));
     if ((v.kind === "blocked") !== Boolean(v["blocked-kind"])) usage("--blocked-kind goes with --kind blocked, and only there");
-    const role = pickRole("reply", v.role, "worker"), evidence = await evidenceFrom(v), options = optionsFrom(v), body = await textArg(positionals[1], stdin);
+    const role = pickRole("reply", v.role, "worker"), evidence = await evidenceFrom(v), options = optionsFrom(v), deadEnds = deadEndsFrom(v), body = await textArg(positionals[1], stdin);
     if (!body) usage("reply needs a body (text or -)");
     let target = null, prevUpdated = null;
-    const written = await write((events) => { target = threadIn(events, positionals[0]); prevUpdated = target.updated; return { kind: v.kind, role, thread: target.thread, repo: target.repo, blocked_kind: v["blocked-kind"] ?? null, body, evidence, options }; });
+    const written = await write((events) => { target = threadIn(events, positionals[0]); prevUpdated = target.updated; return { kind: v.kind, role, thread: target.thread, repo: target.repo, blocked_kind: v["blocked-kind"] ?? null, body, evidence, options, dead_ends: deadEnds }; });
     const done = signed(evidence, written);
     const clock = !written.duplicate && target && env.FEED_THREAD === target.thread ? workerClockLine(target, now, prevUpdated) : null;
     const tail = clock ? clock + "\n" : "";
@@ -835,12 +860,23 @@ export async function run(argv, deps = {}) {
     const evidence = await evidenceFrom(v);
     if (v.retire && evidence.exit !== 0) usage("--retire needs a passing verify");
     const written = await write(() => ({ kind: "verify", role: "system", thread: null, repo: v.repo, evidence, body: null }));
-    const named = evidence.exit === 0 ? foldThreads(await readEvents(file)).filter((t) => t.repo === v.repo && sameHead(t.evidence_head, evidence.head)) : [];
-    const done = signed(evidence, written);
-    if (!v.retire) return done;
-    const { retirable } = await import("./retire.js");
-    const { text } = await reclaim(named.filter(retirable));
-    return { code: 0, out: done.out + (text ? text + "\n" : "") };
+    const events = evidence.exit === 0 ? await readEvents(file) : [], snapshots = foldThreads(events);
+    const named = snapshots.filter((t) => t.repo === v.repo && sameHead(t.evidence_head, evidence.head));
+    const done = signed(evidence, written), struck = await ratchetsOf(named, snapshots, events);
+    let retired = "";
+    if (v.retire) { const { retirable } = await import("./retire.js"); retired = (await reclaim(named.filter(retirable))).text; }
+    const notices = struck.map((r) => r.notice + "\n").join("");
+    if (v.json) return { code: 0, out: JSON.stringify({ id: written.event.id, duplicate: written.duplicate, repo: v.repo, head: evidence.head, exit: evidence.exit, threads: named.map((t) => t.thread), ratchet: struck.map(({ notice, ...r }) => r), retired: retired || null }) + "\n" };
+    return { code: 0, out: done.out + notices + (retired ? retired + "\n" : "") };
+  }
+  if (command === "ratchet") {
+    if (!positionals[0] || positionals.length > 1) usage("ratchet needs one <thread>");
+    const events = await readEvents(file), snapshots = foldThreads(events), t = snapshots.find((x) => x.thread === positionals[0]) ?? usage("unknown thread: " + positionals[0]);
+    let dir = null;
+    if (v["repo-dir"] !== undefined) { const { gitRoot } = await import("./launch.js"); dir = (await gitRoot(v["repo-dir"])) ?? usage("--repo-dir is not inside a git repo: " + v["repo-dir"]); }
+    const files = v.files === undefined ? null : v.files.split(",").map((s) => s.trim()).filter(Boolean);
+    const { inspectRatchet, formatRatchet } = await import("./ratchet.js"), r = await inspectRatchet({ thread: t, snapshots, events, dir, files, exec, now });
+    return emit({ thread: t.thread, ...r }, formatRatchet(t.thread, r));
   }
   if (RETIRE_SET.has(command) || command === "reparent") {
     if (command === "reparent" && !v.parent) usage("reparent needs --parent <thread>|none");
@@ -876,6 +912,27 @@ export async function run(argv, deps = {}) {
     const { snapshots } = await load(), named = all ? null : snapshots.find((t) => t.thread === positionals[0]) ?? usage("unknown thread: " + positionals[0]);
     const { results, retireLine, text } = await reclaim(named ? [named] : snapshots, { dry: Boolean(v["dry-run"]), force: Boolean(v.force) });
     return named ? { code: ["skip", "kept", "partial"].includes(results[0].action) ? 1 : 0, out: retireLine(results[0]) + "\n" } : { code: 0, out: text ? text + "\n" : "no finished threads to retire\n" };
+  }
+  if (command === "outline") {
+    const outline = await import("./outline.js"), [sub = "read", ...extra] = positionals;
+    const check = (r) => { if (!r.ok) throw new Exit(r.code === 400 ? 2 : 1, r.error); return r; };
+    const cwd = deps.cwd ?? process.cwd();
+    const repo = v.repo ?? (await outline.cwdRepo(cwd, exec)) ?? usage("outline needs --repo: " + cwd + " names no repo");
+    const mark = (n) => [n.queued && "queued " + n.queued.repo, n.promoted && "sent to " + n.promoted.repo + (n.promoted.terminal ? " " + n.promoted.terminal : " chat") + " (" + n.promoted.mode + ")", n.collapsed && "folded"].filter(Boolean);
+    const line = (n) => "  ".repeat(n.depth) + "- " + (n.promoted ? "~~" + n.text + "~~" : n.text) + (mark(n).length ? "   [" + mark(n).join(", ") + "]" : "");
+    if (sub === "read") {
+      if (extra.length) usage("outline read takes no positional arguments");
+      if (v.queue) usage("outline read takes no --queue");
+      const r = check(outline.outlineView(file, repo));
+      return emit({ repo: r.repo, nodes: r.nodes, rev: r.rev }, r.nodes.length ? r.nodes.map(line).join("\n") + "\n" : "(the " + r.repo + " outline is empty)\n");
+    }
+    if (sub === "add") {
+      if (extra.length > 1) usage("outline add takes one text (quote it), or - for stdin");
+      const text = (await textArg(extra[0], stdin))?.trim() || usage("outline add needs a text (or -)");
+      const r = check(await outline.addOutline({ file, repo, text, queue: Boolean(v.queue), now }));
+      return emit({ repo: r.repo, node: r.node, rev: r.rev }, `ok ${r.node.id} ${r.repo}${r.node.queued ? " queued" : ""}\n`);
+    }
+    usage("outline takes read|add");
   }
   if (command === "serve") {
     const port = v.port === undefined ? 4200 : /^\d+$/.test(v.port) && Number(v.port) < 65536 ? Number(v.port) : usage("--port must be 0-65535");

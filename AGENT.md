@@ -39,6 +39,9 @@ These are the rules the code does not show. For commands and flags, run `loomr -
 | `cli/orch.js`, `cli/orch-bridge.js`, `cli/config.js` | `loomr lead`, the bridge to a live Lead, agent and model choice |
 | `cli/serve.js`, `cli/chat.js`, `cli/notify-queue.js` | `loomr serve` HTTP API and SSE, the web Chat process, queued Lead notices |
 | `cli/search.js` | `search` ranking, no I/O |
+| `cli/outline.js` | One outline per workspace, `outlines/<repo>.md`: read, add, queue |
+| `cli/policy.js`, `cli/decide.js` | Ship tier (docs, standard, critical) from the changed paths; the optional decision model |
+| `cli/ratchet.js` | 2-strike detector behind `ratchet` and `verify`, and its red-before-green worker brief |
 | `web/` | The served page. `bun run build` writes `web/dist/index.html`; `bun run smoke` drives it in a browser |
 | `mods/loomr`, `mods/loomr-flockbook`, `mods/spec01-*` | Herdr mods |
 | `install.sh`, `uninstall.sh`, `cli/uninstall.js` | Install and its item-by-item undo |

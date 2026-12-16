@@ -3,7 +3,7 @@
 // are drawn here (rounded), the rest stays TextView markdown.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
-import { colWidths, markdownHeight } from "./estimate.js";
+import { colWidths, markdownHeight, HUGE_TEXT } from "./estimate.js";
 import { splitBlocks, tableCells } from "./blocks.js";
 import { MARK, MARK_CURRENT } from "./paper.js";
 
@@ -118,13 +118,34 @@ function marked(view, src, marks) {
   return view;
 }
 
-// The code box under `y` (px from the text's top, at `width`), as written for Copy; null when `y` is not
-// on one. Box places are the estimate's, the same guess the row heights use.
-export function codeBlockAt(text, width, y, k = 1, zoom = 1) {
+// The code boxes of a text drawn `width` px wide, in order: { top, bottom, text }, px from the text's top and the
+// code as written, for Copy. Box places are the estimate's, the same guess the row heights use. A text over
+// HUGE_TEXT has none here: its height is sampled (estimate.js), so no place in it would hold.
+export function codeBoxes(text, width, k = 1, zoom = 1) {
+  const s = String(text ?? "");
+  return s.length > HUGE_TEXT || (!s.includes("```") && !s.includes("~~~")) ? [] : measuredBoxes(s, width, k, zoom);
+}
+
+function measuredBoxes(s, width, k, zoom) {
   const spans = [];
-  markdownHeight(String(text ?? ""), width, spans, k, zoom);
-  const s = spans.find((b) => y >= b.top && y <= b.bottom);
-  return s ? s.lines.join("\n") : null;
+  markdownHeight(s, width, spans, k, zoom);
+  return spans.map((b) => ({ top: b.top, bottom: b.bottom, text: b.lines.join("\n") }));
+}
+
+// The code under `y` (px from the text's top), for the right-click "Copy code"; null when `y` is not on a box.
+export function codeBlockAt(text, width, y, k = 1, zoom = 1) {
+  return measuredBoxes(String(text ?? ""), width, k, zoom).find((b) => y >= b.top && y <= b.bottom)?.text ?? null;
+}
+
+// The hover Copy button on a code box, and how far inside the box's top right corner it sits.
+export const COPY_W = 72, COPY_H = 22, COPY_INSET = 5;
+
+// The button's place for `box` ({ left, right, top, bottom } in the chat list's content px) in a list scrolled
+// `off` px and `view` px tall, against the list's box: the box's top right corner, held at the list's top edge
+// while the box goes on above it. Null when no room for the button is on screen.
+export function copyPlace(box, off, view = Infinity) {
+  const y = Math.min(Math.max(box.top - off, 0) + COPY_INSET, box.bottom - off - COPY_H - COPY_INSET);
+  return y < 0 || y + COPY_H > view ? null : { x: box.right - COPY_W - COPY_INSET, y };
 }
 
 function codeBox(key, b, t, k, marks) {

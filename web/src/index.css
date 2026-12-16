@@ -83,6 +83,26 @@
   .md :not(pre) > code { @apply rounded-md bg-fill px-1 py-px font-mono text-[0.84em] break-words; overflow-wrap: anywhere; }
   .md pre { @apply max-w-full overflow-x-auto rounded-xl bg-fill p-3 font-mono text-xs leading-relaxed; }
   .md pre code { @apply font-mono break-normal; }
+  /* Copy: beside a command line it takes its own seat; on a block it sits in the top right corner, outside the scrolling
+     <pre>. A pointer that hovers reveals it; touch always shows it, faint, with a 40px tap area around the small face. */
+  .code-box { position: relative; min-width: 0; }
+  .code-box pre { padding-right: 40px; }
+  .copy-btn { position: relative; display: inline-flex; flex: none; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 7px; color: var(--ink-3); cursor: pointer; opacity: .7; transition: opacity .14s, color .14s, background .14s; outline: none; }
+  .copy-btn::after { content: ""; position: absolute; inset: -6px; }
+  .copy-btn svg { width: 14px; height: 14px; }
+  .copy-btn .copy-ok, .copy-btn .copy-no, .copy-btn[data-copied] .copy-idle { display: none; }
+  .copy-btn[data-copied="true"] .copy-ok, .copy-btn[data-copied="failed"] .copy-no { display: block; }
+  .copy-btn[data-copied] { opacity: 1; }
+  .copy-btn[data-copied="true"] { color: var(--green); }
+  .copy-btn[data-copied="failed"] { color: var(--red); }
+  .code-box > .copy-btn { position: absolute; top: 7px; right: 6px; background: var(--fill); }
+  .copy-btn:hover { background: var(--soft-2); color: var(--ink); opacity: 1; }
+  .copy-btn:focus-visible { box-shadow: 0 0 0 2px var(--hair-2); opacity: 1; }
+  @media (hover: hover) {
+    .copy-btn:not([data-copied], :focus-visible) { opacity: 0; }
+    .code-box:hover > .copy-btn, [data-cmd]:hover > .copy-btn, [data-row="perm"]:hover > .copy-btn { opacity: 1; }
+  }
+  @media (hover: none) { .copy-btn { margin-block: -4px; } .code-box > .copy-btn { margin: 0; } }
   .md hr { @apply my-3.5 border-border; }
   .md table { @apply block w-full overflow-x-auto text-xs border-collapse; }
   .md th, .md td { @apply border px-2 py-1 text-left; } .md th { @apply bg-fill font-medium; }
@@ -90,7 +110,8 @@
   .msg-a .md { font-size: 14.5px; line-height: 1.75; color: var(--ink); }
   .msg-a .md h1, .msg-a .md h2 { font-size: 16px; font-weight: 640; letter-spacing: -0.01em; }
   .msg-a .md h3, .msg-a .md h4 { font-size: 14.5px; font-weight: 620; }
-  .md-stream > :last-child::after { content: ""; display: inline-block; width: 2px; height: 1.05em; margin-left: 2px; vertical-align: text-bottom; background: var(--ink); animation: caret 1s steps(1) infinite; }
+  .md-stream > .code-box:last-child::after { content: none; }
+  .md-stream > :last-child::after, .md-stream > .code-box:last-child pre::after { content: ""; display: inline-block; width: 2px; height: 1.05em; margin-left: 2px; vertical-align: text-bottom; background: var(--ink); animation: caret 1s steps(1) infinite; }
 
   /* Segmented capsules: Inbox | Threads, the phone's Chat | Inbox | Threads, the Lead engines. */
   .seg { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 99px; background: var(--fill); }
@@ -260,6 +281,68 @@
   :root { --fold-w: 36px; }
   .reply input { height: 42px; font-size: 14px; }
   .term-link { height: 32px; }
+}
+
+/* Outline: the one outline, an outbox to the Leads. Rows step 22px per level; a gutter on the left holds the fold chevrons, so the bullets of a level
+   stand in one column and the faint guides run down from each ancestor's bullet. The text is a textarea over a hidden twin of
+   itself (.otl-grow::after), so a row grows with what is typed and nothing shifts when it starts or stops being edited. */
+@layer components {
+  .otl { --step: 22px; --lh: 24px; --fs: 15px; padding-left: 18px; }
+  .otl-row { position: relative; display: flex; align-items: flex-start; min-width: 0; padding-left: calc(var(--d) * var(--step)); }
+  .otl-guides { position: absolute; top: 0; bottom: 0; left: 0; width: calc(var(--d) * var(--step)); pointer-events: none;
+    background: repeating-linear-gradient(to right, transparent 0 10.5px, var(--hair-2) 10.5px 11.5px, transparent 11.5px var(--step)); opacity: .55; }
+  .otl-chev { position: absolute; top: calc((var(--lh) - 18px) / 2); left: calc(var(--d) * var(--step) - 18px); display: flex; align-items: center; justify-content: center;
+    width: 18px; height: 18px; border-radius: 5px; color: var(--ink-4); opacity: 0; cursor: pointer; transition: opacity .14s, color .14s, background .14s; }
+  .otl-chev svg { width: 12px; height: 12px; }
+  .otl-chev:hover { color: var(--ink); background: var(--soft); }
+  .otl-row[data-editing] > .otl-chev, .otl-row[data-folded] > .otl-chev, .otl-chev:focus-visible { opacity: 1; }
+  @media (hover: hover) { .otl-row:hover > .otl-chev { opacity: 1; } }
+  .otl-bullet { position: relative; display: flex; flex: none; align-items: center; justify-content: center; width: var(--step); height: var(--lh); border-radius: 99px; cursor: pointer; outline: none; }
+  .otl-bullet::before { content: ""; position: absolute; width: 18px; height: 18px; border-radius: 99px; background: var(--soft-2); opacity: 0; transform: scale(.6); transition: opacity .14s, transform .14s var(--ease, ease); }
+  .otl-bullet:hover::before, .otl-bullet:focus-visible::before { opacity: 1; transform: none; }
+  .otl-bullet span { position: relative; width: 5px; height: 5px; border-radius: 99px; background: var(--ink-3); transition: box-shadow .14s, background .14s; }
+  .otl-row[data-folded] > .otl-bullet span { background: var(--ink-2); box-shadow: 0 0 0 4px var(--fill-2); }
+  .otl-body { display: flex; flex: 1; align-items: flex-start; gap: 6px; min-width: 0; }
+  .otl-grow { display: grid; flex: 1; min-width: 0; }
+  .otl-grow::after, .otl-grow > textarea { grid-area: 1 / 1; margin: 0; padding: 0; border: 0; font: inherit; font-size: var(--fs); line-height: var(--lh); letter-spacing: -.003em;
+    white-space: pre-wrap; overflow-wrap: anywhere; }
+  .otl-grow::after { content: attr(data-value) " "; visibility: hidden; }
+  .otl-grow > textarea { display: block; width: 100%; min-width: 0; overflow: hidden; resize: none; background: transparent; color: var(--ink); outline: none; caret-color: var(--ink); }
+  .otl-grow > textarea::placeholder { color: var(--ink-4); }
+  /* A line sent to a Lead: a read-only tombstone, struck through in muted ink; its bullet is hollow. */
+  .otl-row[data-promoted] textarea, .otl-title[data-promoted] textarea { color: var(--ink-3); caret-color: transparent; cursor: default;
+    text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--ink-3) 60%, transparent); text-decoration-thickness: 1px; }
+  .otl-row[data-promoted] > .otl-bullet span { background: transparent; box-shadow: inset 0 0 0 1.25px var(--ink-4); }
+  .otl-tail { display: flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px; max-width: 60%; min-height: var(--lh); }
+  .otl-chip, .otl-pill { display: inline-flex; flex: none; align-items: center; gap: 5px; height: 20px; padding: 0 7px; border-radius: 99px; font-size: 11.5px; font-weight: 520;
+    white-space: nowrap; color: var(--ink-2); background: var(--fill); cursor: pointer; transition: background .14s, color .14s; }
+  .otl-chip:hover, button.otl-pill:hover { background: var(--fill-2); color: var(--ink); }
+  .otl-pill.soft { cursor: default; padding-right: 3px; color: var(--ink-3); background: transparent; box-shadow: inset 0 0 0 1px var(--hair-2); }
+  .otl-x { display: flex; align-items: center; justify-content: center; width: 16px; height: 16px; border-radius: 99px; color: var(--ink-3); cursor: pointer; }
+  .otl-x:hover { background: var(--soft-2); color: var(--ink); }
+  .otl-acts { display: inline-flex; align-items: center; gap: 1px; opacity: 0; transition: opacity .14s; }
+  .otl-row[data-editing] .otl-acts, .otl-acts:focus-within, .otl-acts:has([aria-expanded="true"]) { opacity: 1; }
+  @media (hover: hover) { .otl-row:hover .otl-acts { opacity: 1; } }
+  .otl-act { display: flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 6px; color: var(--ink-4); cursor: pointer; transition: background .14s, color .14s; }
+  .otl-act svg { width: 14px; height: 14px; }
+  .otl-act:hover, .otl-act[aria-expanded="true"] { background: var(--soft); color: var(--ink); }
+  .otl-menu { top: calc(100% + 4px); bottom: auto; min-width: 176px; }
+  .otl-menu kbd { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-4); }
+  .otl-title { padding: 4px 0 10px; }
+  .otl-title .otl-grow::after, .otl-title textarea { font-size: 22px; line-height: 30px; font-weight: 650; letter-spacing: -.015em; }
+  .otl-append { min-height: 56px; cursor: text; }
+}
+@media (max-width: 1023px) {
+  .otl { --step: 20px; --lh: 27px; --fs: 16px; padding-left: 16px; }
+  .otl-row { min-height: 40px; padding-top: 6.5px; padding-bottom: 6.5px; }
+  .otl-chev { top: calc((var(--lh) - 18px) / 2 + 6.5px); }
+  /* The row's own Send: a 40px target that adds no height to its line. */
+  .otl-send { display: flex; flex: none; align-items: center; justify-content: center; width: 40px; height: 40px; margin: -6.5px -8px -6.5px 0; border-radius: 10px; color: var(--ink-3); cursor: pointer; }
+  .otl-send:active { background: var(--soft); color: var(--ink); }
+  .otl-send svg { width: 17px; height: 17px; }
+  .otl-append { min-height: 30vh; }
+  .otl-chip, .otl-pill { height: 24px; font-size: 12px; }
+  .otl-x { width: 22px; height: 22px; }
 }
 
 @keyframes caret { 50% { opacity: 0; } }

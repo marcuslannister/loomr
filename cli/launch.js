@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { spawnExec } from "./runtime.js";
-import { firstLine } from "../mods/spec01-panel/panel.js";
+import { clip, firstLine } from "../mods/spec01-panel/panel.js";
 
 export const AGENTS = {
   claude: (model, prompt) => ["claude", ...(model ? ["--model", model] : []), prompt],
@@ -28,11 +28,14 @@ export function relatedThreads(target, threads, limit = 3) {
   return out;
 }
 export const relatedLines = (related) => related.length ? ["Related threads (loomr show <ID> as needed):", ...related.map((r) => "- [" + r.rel + "] " + r.thread + ": " + r.title)] : [];
-export const firstPrompt = (thread, accept, related = []) => [
+// Failed paths recorded on the thread: the last 5, one bounded line each; loomr show lists them all.
+export const deadEndLines = (deadEnds) => deadEnds.length ? ["Dead ends (do NOT retry these failed paths):", ...deadEnds.slice(-5).map((d) => "- " + clip(d.text, 500))] : [];
+export const firstPrompt = (thread, accept, related = [], deadEnds = []) => [
   "You are the worker for thread " + thread + "." + (accept && accept !== DEFAULT_ACCEPT ? " Note: " + accept : ""),
   "You own the implementation. Aim for the best first-principles solution without legacy baggage or compat shims inside your OWNS. Raise `blocked` only for an irreversible action or conflicting requirements.",
   "Run loomr show " + thread + " first: its intent and latest decision are the only requirements. Progress: loomr reply " + thread + " --kind progress. Evidence: loomr reply " + thread + " --kind evidence --cmd <command> --exit <code> --head <commit>. Decision needed: loomr reply " + thread + " --kind blocked --blocked-kind awaiting_approval --option <A> --option <B> --recommend <A>. Non-blocking environment or tool fault: log it with harness-friction --tool <name> \"<symptom>\" and keep going.",
   ...relatedLines(related),
+  ...deadEndLines(deadEnds),
 ].join("\n");
 
 const git = (dir, args) => spawnExec(["git", "-C", dir, ...args]);

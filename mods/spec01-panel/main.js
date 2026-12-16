@@ -10,6 +10,8 @@ import {
   blockedTag, age, clip, inScope, offScopeBlocked, choicesOf, defaultScope, scopeChips, receiptOf, liveReceipt,
   openTarget, cardStatus, isCompactGroup, compactRow, rowTerminal, pastWorker, freshCount,
 } from "./panel.js";
+import { OutlineTab } from "./outline-tab.js";
+import { stateChange, outlinesDir } from "./outline.js";
 
 const TICK_MS = 1000, REFRESH_MS = 5000, ROW_CHARS = 280, GROUP_STEP = 25;
 const BAR_H = 56;
@@ -39,6 +41,7 @@ export default class Spec01Panel extends View {
     this.expanded = new Set(); this.unfolded = new Set(); this.fullBodies = new Set(); this.reply = null; this.inputs = new Map(); this.picks = new Map();
     this.search = InputState.new({ placeholder: "Search threads…" });
     this.search.on("change", (_e, cx) => cx.notify());
+    this.outliner = new OutlineTab(this, cx); this.outlinesWatched = false;
     if (checking()) return;
     this.loadSnooze(cx);
     this.tick(cx);
@@ -46,7 +49,7 @@ export default class Spec01Panel extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
-        if (cmd === "pending" || cmd === "stream") { this.tab = cmd; cx.notify(); }
+        if (cmd === "pending" || cmd === "stream" || cmd === "outline") { this.tab = cmd; cx.notify(); }
         else if (cmd === "deliverables") { this.tab = "stream"; cx.notify(); }
       }
     });
@@ -54,14 +57,55 @@ export default class Spec01Panel extends View {
       for (;;) {
         const ch = await watchFolder(stateDir(home()));
         if (!ch?.length) return;
-        const onlySnooze = ch.every((p) => String(p).endsWith("snooze.json"));
-        if (ch.some((p) => String(p).endsWith("snooze.json"))) this.loadSnooze(cx);
-        if (!onlySnooze) { this.dirty = true; this.tick(cx); }
+        const touched = stateChange(ch);
+        if (touched.snooze) this.loadSnooze(cx);
+        if (touched.outline) { this.outliner.refresh(cx); this.watchOutlines(cx); }
+        if (touched.feed) { this.dirty = true; this.tick(cx); }
+      }
+    });
+    this.watchOutlines(cx);
+  }
+
+  // The outlines dir (one file per repo) on a watch of its own; it may not exist until the first outline is saved, and the
+  // state dir's watch sees it appear and starts this one again.
+  watchOutlines(cx) {
+    if (this.outlinesWatched) return;
+    this.outlinesWatched = true;
+    cx.spawn(async (cx) => {
+      for (;;) {
+        let ch = null;
+        try { ch = await watchFolder(outlinesDir(home())); } catch { ch = null; }
+        if (!ch?.length) { this.outlinesWatched = false; return; }
+        this.outliner.refresh(cx);
       }
     });
   }
 
   feed(args) { return exec(feedBin(home()), args); }
+  bin() { return feedBin(home()); }
+  toast(ok, text) { this.receipt = receiptOf(ok, text); }
+  workspaceRepo() { return defaultScope(spaces().find((s) => s.active), this.threads); }
+  // A #tmx chip's color: the same live green and alert red the thread cards use.
+  toneColor(tone) { return tone === "live" ? liveGreen() : tone === "blocked" ? TERM_ALERT : tone === "unverified" ? INK.unverified : INK.dim; }
+  // A #tmx chip's click: Threads, scoped so the thread shows, its group open and its card unfolded.
+  openThread(threadId, cx) {
+    const t = this.threads.find((x) => x.thread === threadId);
+    if (!t) return;
+    if (this.repo && t.repo !== this.repo) { this.repo = null; this.scopeOpen = false; }
+    this.search.set_value("");
+    this.streamKey = this.repo + "|";
+    const now = Date.now(), groups = deliverableGroups(inScope(this.threads, this.repo), this.events, { now, snoozed: this.snoozed, query: "" });
+    const key = ["needsYou", "live", "unverified", "verified", "snoozed"].find((k) => groups[k].some((c) => c.thread.thread === threadId));
+    // A question waiting on the human is an Inbox card; every other thread is a Threads row, its group opened far enough.
+    if (key === "needsYou") { this.tab = "pending"; cx.notify(); return; }
+    const at = groups[key]?.findIndex((c) => c.thread.thread === threadId) ?? -1;
+    if (key === "unverified") { if (at >= freshCount(groups.unverified, now)) this.groupLimits.set(key, true); }
+    else if (key === "verified" || key === "snoozed") { this.openSections.add(key); if (at >= this.groupLimitOf(key)) this.groupLimits.set(key, at + 1); }
+    if (key !== "live") this.unfolded.add(threadId);
+    if (!this.expanded.has(threadId)) this.toggleExpand(threadId, cx);
+    this.tab = "stream";
+    cx.notify();
+  }
 
   loadSnooze(cx) {
     cx.spawn(async (cx) => {
@@ -150,6 +194,9 @@ export default class Spec01Panel extends View {
       cx.notify();
     }
     if (this.receipt && !liveReceipt(this.receipt, now)) { this.receipt = null; cx.notify(); }
+    // The Outline follows the scope and the active space (a switch render() saw lands here within a tick).
+    if (this.outliner.follow(cx)) cx.notify();
+    if (this.tab === "outline" && this.outliner.stale(now) && window()?.visible !== false) this.outliner.refresh(cx);
     if (now - this.lastLoad > REFRESH_MS) this.dirty = true;
     if (!this.dirty || this.loading || window()?.visible === false) return;
     this.dirty = false; this.loading = true;
@@ -206,7 +253,7 @@ export default class Spec01Panel extends View {
       this.loadingThreads.delete(threadId); cx.notify();
     });
   }
-  pickScope(repo, cx) { this.repo = repo; this.scopeOpen = false; cx.notify(); }
+  pickScope(repo, cx) { this.repo = repo; this.scopeOpen = false; this.outliner.follow(cx); cx.notify(); }
   toggleScope(cx) { this.scopeOpen = !this.scopeOpen; cx.notify(); }
   send(id, cx) { const i = this.inputs.get(id); return this.answer(id, i?.value() ?? "", cx, i); }
 
@@ -584,6 +631,7 @@ export default class Spec01Panel extends View {
 
   body(now, threads) {
     const clean = INK.clean;
+    if (this.tab === "outline") return this.outliner.body();
     if (this.tab === "pending") {
       const groups = this.groupsFor(threads, now, "");
       const pending = groups.needsYou.map((c) => c.thread);
@@ -642,9 +690,10 @@ export default class Spec01Panel extends View {
       this.viewCache = { key: vkey, chips, threads, pending };
     }
     const { chips, threads, pending } = this.viewCache, notice = this.error ? { ok: false, text: "Feed read failed · " + this.error } : liveReceipt(this.receipt, now);
+    const queued = this.outliner.queued();
     const head = clean
-      ? h_flex().flex_none().h(BAR_H).px(14).gap(4).items_center().bg(INK.chrome).child(this.cleanTab("pending", "Inbox", pending, pending > 0)).child(this.cleanTab("stream", "Threads")).child(div().flex_1()).child(this.scopeControl())
-      : h_flex().flex_none().h(44).px(14).gap(6).items_center().bg(INK.chrome).border_b(1).border_color(INK.hair).child(hwSegments().child(this.tabKey("pending", `Inbox (${pending})`, INK.blocked)).child(this.tabKey("stream", "Threads", INK.working))).child(div().flex_1()).child(hwReadout(`${threads.length} threads${this.error ? " · read failed" : ""}`));
+      ? h_flex().flex_none().h(BAR_H).px(14).gap(4).items_center().bg(INK.chrome).child(this.cleanTab("pending", "Inbox", pending, pending > 0)).child(this.cleanTab("stream", "Threads")).child(this.cleanTab("outline", "Outline", queued)).child(div().flex_1()).child(this.scopeControl())
+      : h_flex().flex_none().h(44).px(14).gap(6).items_center().bg(INK.chrome).border_b(1).border_color(INK.hair).child(hwSegments().child(this.tabKey("pending", `Inbox (${pending})`, INK.blocked)).child(this.tabKey("stream", "Threads", INK.working)).child(this.tabKey("outline", queued ? `Outline (${queued})` : "Outline", INK.accent))).child(div().flex_1()).child(hwReadout(`${threads.length} threads${this.error ? " · read failed" : ""}`));
     return v_flex().size_full().min_h(0).gap(clean ? 0 : 10).bg(INK.chrome).text_color(INK.foreground)
       .child(head)
       .when(clean && this.scopeOpen, (el) => el.child(this.scopeDrawer(chips)))

@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onSettled } from "so
 import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, Inbox, Link2, ListTree, Pencil, Quote, RotateCcw, RotateCw, SquareTerminal, X } from "./icons.jsx";
 import { pendingOf, deliverableGroups, GROUP_ROWS, sliceGroup, SNOOZE_1D_MS, SNOOZE_3D_MS, cardStatus, isCompactGroup, compactRow, freshCount, rowTerminal, pastWorker, eventBodyText, evidenceUrl, historySlice, HISTORY_PAGE, HISTORY_STEP, summaryOf, SUMMARY_CHARS, plain, ACTION, choicesOf, age, clip, hrefOf } from "../../mods/spec01-panel/panel.js";
 import { Button, buttonVariants, ScrollArea, Sheet, Skeleton, cn } from "./ui.jsx";
+import { CopyButton } from "./copy.jsx";
 import { Body, ConfirmPick, DecisionOptions, Empty, ExpandToggle, Markdown, Mono, ReplyBox, TermBadge, createPick } from "./bits.jsx";
 import { createTerminal } from "./data.js";
 import { byline } from "./orch.js";
@@ -238,7 +239,12 @@ export function Evidence(props) {
   return (
     <div data-evidence class="flex min-w-0 flex-col gap-1.5">
       <div class="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11.5px] text-ink-3">
-        <Show when={props.ev.cmd}><span class="min-w-0 flex-1 break-all"><span class="select-none text-ink-4">$ </span>{props.ev.cmd}</span></Show>
+        <Show when={props.ev.cmd}>
+          <span data-cmd class="flex min-w-0 flex-1 items-center gap-1.5">
+            <span class="min-w-0 break-all"><span class="select-none text-ink-4">$ </span>{props.ev.cmd}</span>
+            <CopyButton what="command" text={() => props.ev.cmd} />
+          </span>
+        </Show>
         <span class="ml-auto flex shrink-0 items-center gap-2.5">
           <Show when={props.ev.exit != null}><span class="inline-flex items-center gap-1.5 text-ink-2"><span class={cn("dot", props.ev.exit === 0 ? "green" : "red")} />exit {props.ev.exit}</span></Show>
           <Show when={props.ev.head}><span class="text-ink-3">{props.ev.head.slice(0, 7)}</span></Show>

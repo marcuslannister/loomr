@@ -35,7 +35,7 @@ const out = process.argv[2] ?? "/tmp/loomr-web-deliv-shots";
 mkdirSync(out, { recursive: true });
 
 // Every scene runs at once, in a process with a feed, servers and a browser of its own. LOOMR_SMOKE_SCENE=<name> runs one alone.
-const SCENES = ["desk", "scroll", "worker", "lead", "rename", "inbox", "threads", "sizes", "phone", "phoneBar", "offline", "deckPhone", "deck", "deckConfirm", "cards", "sends"];
+const SCENES = ["desk", "scroll", "worker", "lead", "rename", "inbox", "threads", "sizes", "phone", "phoneBar", "offline", "deckPhone", "deck", "deckConfirm", "cards", "sends", "outline", "outlinePhone", "copy"];
 const only = process.env.LOOMR_SMOKE_SCENE;
 const report = (checks) => {
   const failed = checks.filter(([, ok]) => !ok).length;
@@ -708,10 +708,10 @@ scenes.desk = async () => {
     const codes = await page.evaluate(() => Promise.all(["/api/orch/list?repo=alpha", "/api/chat/history?repo=alpha"].map((u) => fetch(u).then((r) => r.status))));
     if (codes.some((c) => c !== 200)) throw new Error("statuses " + codes);
   });
-  await step("desktop right column has exactly 2 tabs: Inbox | Threads", async () => {
+  await step("desktop right column has exactly 3 tabs: Inbox | Threads | Outline", async () => {
     const tabs = await page.getByRole("tab").allInnerTexts();
     const names = tabs.map((t) => t.replace(/\d+/g, "").trim());
-    if (names.join("|") !== "Inbox|Threads") throw new Error("tabs are " + names.join("|"));
+    if (names.join("|") !== "Inbox|Threads|Outline") throw new Error("tabs are " + names.join("|"));
   });
   await step("desktop 1440px geometry: zero overflow, single-line status, non-overlapping long options", async () => {
     await assertNoOverflow(page);
@@ -2716,6 +2716,639 @@ scenes.sends = async () => {
     if (JSON.stringify(sends.at(-1)) !== JSON.stringify(["t1", text])) throw new Error("Retry sent " + JSON.stringify(sends.at(-1)));
   });
   await clocked.context().close();
+};
+
+// The Outline on a feed copy of its own (outlines/<repo>.md live beside it) with a #tmx thread blocked in alpha; its hc logs
+// every send, and the idle pull is off so a queued line stays queued.
+const outlineDesk = async (name) => {
+  const tdir = join(dir, name);
+  mkdirSync(tdir);
+  const fileT = join(tdir, "feed-v2.jsonl"), tEnv = { FEED_FILE: fileT }, outlineSends = [];
+  const execT = async (cmd) => { if (cmd[0] === "hc" && cmd[1] === "send") outlineSends.push([cmd[2], cmd[3]]); return exec(cmd); };
+  copyFileSync(file, fileT);
+  await feed(["post", "--repo", "alpha", "--thread", "tmxsmoke1", "--title", "Outline chip target"], "", tEnv, execT);
+  await feed(["reply", "tmxsmoke1", "--kind", "blocked", "--blocked-kind", "needs_input", "-"], "Which name?", tEnv, execT);
+  setRole(fileT, "S-guard", true, { terminal: "t1", agent: "antigravity", repo: "alpha" });
+  const srv = serve({ port: 0, env: { ...serveEnv, FEED_FILE: fileT }, exec: execT, chat, outlineFlushMs: 0 });
+  return { srv, url: "http://127.0.0.1:" + srv.port, outlineSends };
+};
+// The rows on screen: two spaces per level, "~" before a sent (struck) line.
+const outlineRows = (page) => page.locator("[data-outline] [data-node]").evaluateAll((els) => els.map((e) => "  ".repeat(+e.dataset.depth) + (e.dataset.promoted !== undefined ? "~" : "") + e.querySelector("textarea").value));
+const outlineApi = (page, path, body) => page.evaluate(([p, b]) => fetch(p, b ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) } : undefined).then((r) => r.json()), [path, body]);
+const eqRows = async (page, want, what) => {
+  const end = Date.now() + 3000;
+  let got = await outlineRows(page);
+  while (JSON.stringify(got) !== JSON.stringify(want) && Date.now() < end) { await page.waitForTimeout(50); got = await outlineRows(page); }
+  if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(what + ": rows " + JSON.stringify(got) + ", want " + JSON.stringify(want));
+};
+const focusedNode = (page) => page.evaluate(() => document.activeElement?.dataset?.nodeInput ? document.activeElement.value : null);
+const savedOutline = async (page) => { await page.locator('[data-save-state="saved"]').waitFor(); };
+const left = (page, sel) => page.locator(sel).first().evaluate((el) => Math.round(el.getBoundingClientRect().left));
+
+scenes.outline = async () => {
+  const { srv, url, outlineSends } = await outlineDesk("outline-desk");
+  const page = await open({ url, viewport: { width: 1440, height: 900 }, colorScheme: "light" });
+  const T = page.locator("[data-outline]"), chatSec = page.locator('section[aria-label="Lead chat"]');
+  const rowOf = (text) => T.locator('[data-node]:has(> .otl-body > .otl-grow[data-value="' + text + '"])');
+  const input = (text) => rowOf(text).locator("textarea");
+  const railTabs = () => page.locator('[role="tablist"]').last().locator('[role="tab"]').evaluateAll((els) => els.map((e) => e.dataset.tab + (e.getAttribute("aria-selected") === "true" ? "*" : "")).join(" "));
+  try {
+    await step("Outline: a third right-rail tab (Inbox | Threads | Outline) docks the one outline beside the Chat; nothing in the sidebar, no 4th column", async () => {
+      await page.getByLabel("Ask Lead").waitFor();
+      const r = await outlineApi(page, "/api/outline/save", { repo: "alpha", nodes: [{ id: "old1", text: "An older thought", depth: 0 }, { id: "old2", text: "its detail", depth: 1 }] });
+      if (!r.ok || r.repo !== "alpha" || Object.keys(r).sort().join() !== "nodes,ok,repo,rev") throw new Error("seed save " + JSON.stringify(r));
+      await page.getByLabel("Ask Lead").fill("a draft the Chat keeps");
+      if ((await railTabs()) !== "pending* deliverables outline") throw new Error("rail tabs " + (await railTabs()));
+      if (await page.locator('aside[aria-label="Projects and live terminals"] [data-outline-open]').count()) throw new Error("an Outline row in the sidebar");
+      await page.locator('[role="tab"][data-tab="outline"]').click();
+      await page.locator('[data-outline="rail"]').waitFor();
+      await page.locator('[data-cols="3"][data-outline-mode="rail"]').waitFor();
+      if ((await railTabs()) !== "pending deliverables outline*") throw new Error("rail tabs " + (await railTabs()));
+      await eqRows(page, ["An older thought", "  its detail"], "seeded");
+      if (!(await chatSec.isVisible())) throw new Error("the Chat hid behind the docked Outline");
+      const xs = [await left(page, "aside[aria-label='Projects and live terminals']"), await left(page, 'section[aria-label="Lead chat"]'), await left(page, '[data-outline="rail"]')];
+      if (!(xs[0] < xs[1] && xs[1] < xs[2])) throw new Error("columns at " + xs);
+      if ((await page.getByLabel("Ask Lead").inputValue()) !== "a draft the Chat keeps") throw new Error("the Chat lost its draft");
+      await assertNoOverflow(page);
+      await page.screenshot({ path: join(out, "outline-rail-1440.png") });
+    });
+
+    await step("Outline: the header's Expand icon moves it into the middle column (720px, the Chat kept mounted behind it, the rail back on Inbox); Dock puts it back in the rail", async () => {
+      const btn = T.locator("[data-outline-expand]");
+      if ((await btn.getAttribute("aria-label")) !== "Expand to center") throw new Error("button reads " + (await btn.getAttribute("aria-label")));
+      await btn.click();
+      await page.locator('[data-outline="center"]').waitFor();
+      await page.locator('[data-outline-mode="center"]').waitFor();
+      if ((await page.locator('[data-outline="rail"]').count()) !== 0) throw new Error("two Outlines at once");
+      const w = await T.locator(".otl").evaluate((el) => el.getBoundingClientRect().width);
+      if (w > 720.5 || w < 600) throw new Error("reading column " + w + "px");
+      if ((await chatSec.count()) !== 1 || (await chatSec.isVisible())) throw new Error("the Chat unmounted or still shows over the expanded Outline");
+      if ((await railTabs()) !== "pending* deliverables outline") throw new Error("rail tabs while expanded " + (await railTabs()));
+      await page.locator('[data-panel="pending"]').waitFor();
+      const dock = T.locator("[data-outline-expand]");
+      if ((await dock.getAttribute("aria-label")) !== "Dock in right rail" || (await dock.getAttribute("aria-pressed")) !== "true") throw new Error("expanded button reads " + (await dock.getAttribute("aria-label")));
+      await assertNoOverflow(page);
+      await page.screenshot({ path: join(out, "outline-center-1440.png") });
+      await dock.click();
+      await page.locator('[data-outline="rail"]').waitFor();
+      await chatSec.waitFor({ state: "visible" });
+      if ((await page.getByLabel("Ask Lead").inputValue()) !== "a draft the Chat keeps") throw new Error("the Chat lost its draft across expand and dock");
+      // The Outline tab of the rail docks an expanded Outline too, and the choice outlives a reload.
+      await T.locator("[data-outline-expand]").click();
+      await page.locator('[data-outline="center"]').waitFor();
+      await page.reload();
+      await page.locator('[data-outline="center"]').waitFor();
+      await page.locator('[role="tab"][data-tab="outline"]').click();
+      await page.locator('[data-outline="rail"]').waitFor();
+      await T.locator("[data-outline-expand]").click();
+      await page.locator('[data-outline="center"]').waitFor();
+    });
+
+    await step("Outline keys: typing, Enter splits at the caret, Tab indents, Shift+Tab outdents, ArrowUp/Down walk the lines; no checkbox, and Cmd+Enter does nothing", async () => {
+      await T.locator("[data-append]").click();
+      await page.waitForFunction(() => document.activeElement?.dataset?.nodeInput);
+      await page.keyboard.type("Plan the release");
+      await page.keyboard.press("Enter");
+      await page.keyboard.type("Draft notesShip it");
+      for (let i = 0; i < 7; i++) await page.keyboard.press("ArrowLeft");
+      await page.keyboard.press("Enter");
+      await eqRows(page, ["An older thought", "  its detail", "Plan the release", "Draft notes", "Ship it"], "after the split");
+      if ((await focusedNode(page)) !== "Ship it") throw new Error("the caret did not follow the split");
+      await page.keyboard.press("Tab");
+      await eqRows(page, ["An older thought", "  its detail", "Plan the release", "Draft notes", "  Ship it"], "after Tab");
+      await page.keyboard.press("Shift+Tab");
+      await eqRows(page, ["An older thought", "  its detail", "Plan the release", "Draft notes", "Ship it"], "after Shift+Tab");
+      await page.keyboard.press("Tab");
+      await page.keyboard.press("ArrowUp");
+      if ((await focusedNode(page)) !== "Draft notes") throw new Error("ArrowUp went to " + (await focusedNode(page)));
+      await page.keyboard.press("ArrowDown");
+      if ((await focusedNode(page)) !== "Ship it") throw new Error("ArrowDown went to " + (await focusedNode(page)));
+      await page.keyboard.press("ControlOrMeta+Enter");
+      await page.waitForTimeout(150);
+      await eqRows(page, ["An older thought", "  its detail", "Plan the release", "Draft notes", "  Ship it"], "after Cmd+Enter");
+      if (await T.locator('[role="checkbox"]').count()) throw new Error("a checkbox is left");
+      await page.keyboard.type("!");
+      await page.keyboard.press("ControlOrMeta+z");
+      await eqRows(page, ["An older thought", "  its detail", "Plan the release", "Draft notes", "  Ship it"], "undo");
+      await page.keyboard.press("ControlOrMeta+Shift+z");
+      await eqRows(page, ["An older thought", "  its detail", "Plan the release", "Draft notes", "  Ship it!"], "redo");
+      await page.keyboard.press("Backspace");
+    });
+
+    await step("Outline: ⌘↑ folds a line (ringed bullet, children gone), ⌘↓ and the hover chevron unfold it", async () => {
+      await input("Draft notes").click();
+      await page.keyboard.press("ControlOrMeta+ArrowUp");
+      await eqRows(page, ["An older thought", "  its detail", "Plan the release", "Draft notes"], "folded");
+      if ((await rowOf("Draft notes").getAttribute("data-folded")) === null) throw new Error("no folded mark");
+      const ring = await rowOf("Draft notes").locator(".otl-bullet span").evaluate((el) => getComputedStyle(el).boxShadow);
+      if (!ring || ring === "none") throw new Error("the folded bullet has no ring");
+      await page.keyboard.press("ControlOrMeta+ArrowDown");
+      await eqRows(page, ["An older thought", "  its detail", "Plan the release", "Draft notes", "  Ship it"], "unfolded");
+      if (await rowOf("Plan the release").locator("[data-fold]").count()) throw new Error("a line with no children has a chevron");
+      await page.evaluate(() => document.activeElement?.blur());
+      await rowOf("Draft notes").hover();
+      await rowOf("Draft notes").locator("[data-fold]").click();
+      await eqRows(page, ["An older thought", "  its detail", "Plan the release", "Draft notes"], "folded by the chevron");
+      if (await page.evaluate(() => document.activeElement?.tagName === "TEXTAREA")) throw new Error("a chevron click took the focus into a line");
+      await rowOf("Draft notes").locator("[data-fold]").click();
+      await eqRows(page, ["An older thought", "  its detail", "Plan the release", "Draft notes", "  Ship it"], "unfolded by the chevron");
+    });
+
+    await step("Outline saves itself as one tree and survives a reload; ⌘⇧D jumps to it from anywhere, docked or expanded, keys inside", async () => {
+      await savedOutline(page);
+      const v = await outlineApi(page, "/api/outline?repo=alpha");
+      const saved = v.nodes.map((n) => "  ".repeat(n.depth) + n.text);
+      if (JSON.stringify(saved) !== JSON.stringify(["An older thought", "  its detail", "Plan the release", "Draft notes", "  Ship it"])) throw new Error("server holds " + JSON.stringify(saved));
+      if (Object.keys(v.nodes[0]).sort().join() !== "collapsed,depth,id,promoted,queued,text") throw new Error("node shape " + Object.keys(v.nodes[0]));
+      // Docked on Inbox, reloaded: the Outline waits behind its tab until ⌘⇧D.
+      await T.locator("[data-outline-expand]").click();
+      await page.locator('[role="tab"][data-tab="pending"]').click();
+      await page.reload();
+      await page.getByLabel("Ask Lead").waitFor();
+      if (await T.count()) throw new Error("the Outline opened by itself");
+      await page.locator("body").click({ position: { x: 700, y: 400 } });
+      await page.keyboard.press("ControlOrMeta+Shift+KeyD");
+      await page.locator('[data-outline="rail"]').waitFor();
+      await eqRows(page, ["An older thought", "  its detail", "Plan the release", "Draft notes", "  Ship it"], "after reload");
+      await page.waitForFunction(() => document.activeElement?.closest?.("[data-outline]") && document.activeElement.dataset.nodeInput);
+      await T.locator("[data-outline-expand]").click();
+      await page.locator('[data-outline="center"]').waitFor();
+      await page.getByLabel("Ask Lead").evaluate((el) => el.focus());
+      await page.keyboard.press("ControlOrMeta+Shift+KeyD");
+      await page.waitForFunction(() => document.activeElement?.closest?.('[data-outline="center"]') && document.activeElement.dataset.nodeInput);
+    });
+
+    await step("Outline: a bullet hoists its line (breadcrumbs Outline › Parent › Node, an editable title, children at depth 0); ⌥← and a crumb go back", async () => {
+      await rowOf("Draft notes").locator("[data-bullet]").click();
+      await T.locator("[data-hoist]").waitFor();
+      let crumbs = (await T.locator("[data-crumbs]").innerText()).replace(/\s+/g, " ").trim();
+      if (crumbs !== "Outline › Draft notes") throw new Error("crumbs read " + crumbs);
+      if ((await T.locator("[data-hoist-title] textarea").inputValue()) !== "Draft notes") throw new Error("title is not the line");
+      await eqRows(page, ["Ship it"], "hoisted rows");
+      await T.locator("[data-hoist-title] textarea").press("End");
+      await page.keyboard.type(" v2");
+      await input("Ship it").click();
+      await page.keyboard.press("Alt+ArrowRight");
+      await page.waitForFunction(() => document.querySelector("[data-hoist-title] textarea")?.value === "Ship it");
+      crumbs = (await T.locator("[data-crumbs]").innerText()).replace(/\s+/g, " ").trim();
+      if (crumbs !== "Outline › Draft notes v2 › Ship it") throw new Error("nested crumbs read " + crumbs);
+      await page.keyboard.press("Alt+ArrowLeft");
+      await page.waitForFunction(() => document.querySelector("[data-hoist-title] textarea")?.value === "Draft notes v2");
+      await T.locator('[data-crumb="outline"]').click();
+      await T.locator("[data-hoist]").waitFor({ state: "detached" });
+      await eqRows(page, ["An older thought", "  its detail", "Plan the release", "Draft notes v2", "  Ship it"], "back from the hoist");
+    });
+
+    await step("Outline: a #tmx reference shows its thread's live status from /api/state and opens the thread, docking the expanded Outline", async () => {
+      await input("Plan the release").click();
+      await page.keyboard.press("End");
+      await page.keyboard.type(" see #tmxsmoke1");
+      const chip = T.locator('[data-thread-chip="tmxsmoke1"]');
+      await chip.waitFor();
+      const t = (await outlineApi(page, "/api/state")).threads.find((x) => x.thread === "tmxsmoke1");
+      if (!/^BLOCKED/.test(t?.status ?? "")) throw new Error("state says " + t?.status);
+      if ((await chip.getAttribute("data-status")) !== "Blocked" || !(await chip.locator(".bang").count())) throw new Error("chip reads " + (await chip.getAttribute("data-status")));
+      await savedOutline(page);
+      await chip.click();
+      const wv = page.locator('section[aria-label="Worker view"]');
+      await wv.waitFor();
+      await wv.getByText("Outline chip target").first().waitFor();
+      await page.locator('[data-outline="rail"]').waitFor();
+    });
+
+    await step("Outline: Send to Lead → Queue for idle shows Queued · alpha (and a dot on the Outline tab), one click cancels it", async () => {
+      const line = rowOf("Plan the release see #tmxsmoke1");
+      await line.hover();
+      await line.locator("[data-send-node]").click();
+      const panel = page.locator("[data-send-panel]");
+      await panel.waitFor();
+      if ((await panel.getByLabel("Target workspace").inputValue()) !== "alpha") throw new Error("workspace defaults to " + (await panel.getByLabel("Target workspace").inputValue()));
+      if ((await panel.locator("[data-context-count]").innerText()).trim() !== "1 node") throw new Error("count reads " + (await panel.locator("[data-context-count]").innerText()));
+      if (await panel.locator("[data-include-parents]").count()) throw new Error("a top-level line offers parent context");
+      await panel.locator("[data-queue]").click();
+      await panel.waitFor({ state: "detached" });
+      const pill = line.locator("[data-queued-pill]");
+      await pill.waitFor();
+      if (!(await pill.innerText()).includes("Queued · alpha")) throw new Error("pill reads " + (await pill.innerText()));
+      await page.locator('[role="tab"][data-tab="outline"] .dot').waitFor();
+      const q = (await outlineApi(page, "/api/outline?repo=alpha")).nodes.find((n) => n.text.startsWith("Plan the release"));
+      if (q.queued?.repo !== "alpha" || q.promoted) throw new Error("server queue " + JSON.stringify(q));
+      await pill.locator("[data-cancel-queue]").click();
+      await pill.waitFor({ state: "detached" });
+      await page.locator('[role="tab"][data-tab="outline"] .dot').waitFor({ state: "detached" });
+      const c = (await outlineApi(page, "/api/outline?repo=alpha")).nodes.find((n) => n.text.startsWith("Plan the release"));
+      if (c.queued) throw new Error("cancel left " + JSON.stringify(c.queued));
+      if (outlineSends.length) throw new Error("queue sent " + JSON.stringify(outlineSends));
+    });
+
+    await step("Outline: Send now hands a line and its sub-items to alpha's Lead (a refused send says No live Lead inline, nothing struck); the server strikes it: folded, Sent · alpha, read-only muted strikethrough, its child too", async () => {
+      const from = rowOf("Ship it");
+      await from.hover();
+      await from.locator("[data-node-menu]").click();
+      await from.locator("[data-menu-send]").click();
+      let panel = page.locator("[data-send-panel]");
+      await panel.waitFor();
+      if ((await panel.locator("[data-include-parents]").getAttribute("aria-checked")) !== "true") throw new Error("a nested line does not default to parent context");
+      await page.route("**/api/outline/promote", (r) => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: false, error: "no live lead for repo alpha" }) }));
+      await panel.locator("[data-send-now]").click();
+      await panel.locator("[data-send-error]").getByText("No live Lead for alpha").waitFor();
+      await page.unroute("**/api/outline/promote");
+      await page.keyboard.press("Escape");
+      await panel.waitFor({ state: "detached" });
+      if (await T.locator("[data-promoted]").count()) throw new Error("a refused send struck a line");
+      const dn = rowOf("Draft notes v2");
+      await dn.hover();
+      await dn.locator("[data-send-node]").click();
+      panel = page.locator("[data-send-panel]");
+      await panel.waitFor();
+      if ((await panel.locator("[data-context-count]").innerText()).trim() !== "1 node + 1 sub-item") throw new Error("count reads " + (await panel.locator("[data-context-count]").innerText()));
+      await panel.locator("[data-send-now]").click();
+      await panel.waitFor({ state: "detached" });
+      const pill = dn.locator("[data-sent-pill]");
+      await pill.waitFor();
+      if (!(await pill.innerText()).includes("Sent · alpha")) throw new Error("pill reads " + (await pill.innerText()));
+      await eqRows(page, ["An older thought", "  its detail", "Plan the release see #tmxsmoke1", "~Draft notes v2"], "sent and folded");
+      const sent = outlineSends.find(([t, text]) => t === "t1" && text.includes("Draft notes v2"));
+      if (!sent || !sent[1].includes("Ship it") || !sent[1].startsWith("<loomr> OUTLINE:")) throw new Error("hc sends " + JSON.stringify(outlineSends));
+      // The tombstone: struck, muted, read-only, no Send; it still unfolds to show what went out, its child struck with it.
+      const look = await input("Draft notes v2").evaluate((el) => ({ ro: el.readOnly, deco: getComputedStyle(el).textDecorationLine, ink: getComputedStyle(el).color }));
+      const live = await input("Plan the release see #tmxsmoke1").evaluate((el) => getComputedStyle(el).color);
+      if (!look.ro || !look.deco.includes("line-through") || look.ink === live) throw new Error("tombstone looks " + JSON.stringify(look) + " vs " + live);
+      if (await dn.locator("[data-send-node]").count()) throw new Error("a sent line offers Send");
+      await input("Draft notes v2").click();
+      await page.keyboard.press("End");
+      await page.keyboard.type("XYZ");
+      await page.keyboard.press("Backspace");
+      await page.keyboard.press("Tab");
+      if ((await input("Draft notes v2").inputValue()) !== "Draft notes v2") throw new Error("a sent line took typing");
+      await eqRows(page, ["An older thought", "  its detail", "Plan the release see #tmxsmoke1", "~Draft notes v2"], "keys on a sent line");
+      await dn.locator("[data-fold]").click();
+      await eqRows(page, ["An older thought", "  its detail", "Plan the release see #tmxsmoke1", "~Draft notes v2", "  ~Ship it"], "a sent line unfolds");
+      const sv = (await outlineApi(page, "/api/outline?repo=alpha")).nodes.filter((n) => n.promoted).map((n) => n.text + ":" + n.promoted.repo + ":" + n.promoted.mode);
+      if (sv.join() !== "Draft notes v2:alpha:now,Ship it:alpha:now") throw new Error("server strikes " + sv);
+      // A second send of the same line is refused by the page and the server alike.
+      const again = await outlineApi(page, "/api/outline/promote", { nodeId: (await outlineApi(page, "/api/outline?repo=alpha")).nodes.find((n) => n.text === "Draft notes v2").id, repo: "alpha", mode: "now" });
+      if (!again.alreadyPromoted || outlineSends.length !== 1) throw new Error("resend " + JSON.stringify(again) + " sends " + outlineSends.length);
+      // A page cannot rewrite or clear a strike: the server restores it on save.
+      const forged = (await outlineApi(page, "/api/outline?repo=alpha")).nodes.map((n) => (n.text === "Ship it" ? { ...n, text: "rewritten", promoted: null } : n));
+      const back = (await outlineApi(page, "/api/outline/save", { repo: "alpha", nodes: forged })).nodes.find((n) => n.id === forged.find((f) => f.text === "rewritten").id);
+      if (back.text !== "Ship it" || !back.promoted) throw new Error("save forged " + JSON.stringify(back));
+      await page.screenshot({ path: join(out, "outline-sent-1440.png") });
+    });
+
+    await step("Outline: a sent line can still be deleted (menu Delete), and the deletion is saved", async () => {
+      const kid = rowOf("Ship it");
+      await kid.hover();
+      await kid.locator("[data-node-menu]").click();
+      await kid.locator("[data-menu-delete]").click();
+      await eqRows(page, ["An older thought", "  its detail", "Plan the release see #tmxsmoke1", "~Draft notes v2"], "after delete");
+      await savedOutline(page);
+      const texts = (await outlineApi(page, "/api/outline?repo=alpha")).nodes.map((n) => n.text);
+      if (texts.includes("Ship it")) throw new Error("server still holds the deleted line");
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.locator('[data-outline="rail"]').waitFor();
+      await assertNoOverflow(page);
+      await T.locator("[data-outline-expand]").click();
+      await page.locator('[data-outline="center"]').waitFor();
+      await assertNoOverflow(page);
+    });
+
+    await step("Outline: one per workspace: scoping to beta opens beta's own (its pill reads beta, nothing of alpha's); a line written there and the switch back land in beta alone, alpha's comes back untouched, and Send defaults to the open workspace", async () => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      const alphaRows = ["An older thought", "  its detail", "Plan the release see #tmxsmoke1", "~Draft notes v2"], rail = page.locator("aside[aria-label='Projects and live terminals']");
+      const pillOf = () => T.locator("[data-outline-repo]").getAttribute("data-outline-repo", { timeout: 3000 }).catch(() => null);
+      if ((await pillOf()) !== "alpha") throw new Error("the Outline names " + (await pillOf()) + ", " + (await T.count()) + " Outlines, mode " + (await T.getAttribute("data-outline").catch(() => "?")));
+      await rail.locator('[data-space="beta"]').click();
+      await T.locator('[data-outline-repo="beta"]').waitFor();
+      await eqRows(page, [""], "beta's outline (one blank line to write in)");
+      await T.locator("[data-append]").click();
+      await page.waitForFunction(() => document.activeElement?.dataset?.nodeInput !== undefined);
+      await page.keyboard.type("Beta only");
+      await rail.locator('[data-space="alpha"]').click(); // well inside the save debounce
+      await T.locator('[data-outline-repo="alpha"]').waitFor();
+      await eqRows(page, alphaRows, "alpha after a trip to beta");
+      const texts = async (repo) => (await outlineApi(page, "/api/outline?repo=" + repo)).nodes.map((n) => n.text);
+      const end = Date.now() + 3000;
+      while (!(await texts("beta")).includes("Beta only") && Date.now() < end) await page.waitForTimeout(50);
+      if (JSON.stringify(await texts("beta")) !== '["Beta only"]') throw new Error("beta holds " + JSON.stringify(await texts("beta")));
+      if ((await texts("alpha")).includes("Beta only")) throw new Error("beta's line leaked into alpha");
+      await rail.locator('[data-space="beta"]').click();
+      await T.locator('[data-outline-repo="beta"]').waitFor();
+      await eqRows(page, ["Beta only"], "beta again");
+      const row = rowOf("Beta only");
+      await row.hover();
+      await row.locator("[data-send-node]").click();
+      const panel = page.locator("[data-send-panel]");
+      await panel.waitFor();
+      if ((await panel.getByLabel("Target workspace").inputValue()) !== "beta") throw new Error("beta's Send defaults to " + (await panel.getByLabel("Target workspace").inputValue()));
+      await page.keyboard.press("Escape");
+      await panel.waitFor({ state: "detached" });
+      await assertNoOverflow(page);
+      await page.screenshot({ path: join(out, "outline-beta-1440.png") });
+      await rail.locator('[data-space="*"]').click();
+      // All Workspaces: the Outline is the Chat's project's.
+      const chatRepo = await page.evaluate(() => localStorage.getItem("loomr.chat.repo"));
+      if (!["alpha", "beta"].includes(chatRepo)) throw new Error("the Chat is on " + chatRepo);
+      await T.locator('[data-outline-repo="' + chatRepo + '"]').waitFor();
+      await eqRows(page, chatRepo === "alpha" ? alphaRows : ["Beta only"], chatRepo + " under All Workspaces");
+      if (outlineSends.length !== 1) throw new Error("switching sent " + JSON.stringify(outlineSends));
+    });
+  } finally {
+    await page.context().close();
+    srv.stop(true);
+  }
+};
+
+scenes.outlinePhone = async () => {
+  // The phone Chat keeps its half-written message across a trip to the Outline (its view stays mounted, hidden).
+  const { srv, url, outlineSends } = await outlineDesk("outline-phone");
+  const page = await open({ url, viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: "light" });
+  const T = page.locator("[data-outline]");
+  const rowOf = (text) => T.locator('[data-node]:has(> .otl-body > .otl-grow[data-value="' + text + '"])');
+  try {
+    await step("phone Outline: a top-bar Outline button right beside the theme toggle, clear of Chat | Inbox | Threads; it opens a browse view with Back and no keyboard", async () => {
+      await page.getByRole("tab", { name: /Chat/ }).click();
+      await page.getByLabel("Ask Lead").fill("a phone draft");
+      const btn = page.locator("[data-outline-open]");
+      await btn.waitFor();
+      if ((await btn.getAttribute("aria-label")) !== "Outline") throw new Error("button named " + (await btn.getAttribute("aria-label")));
+      const next = await btn.evaluate((el) => el.nextElementSibling?.getAttribute("aria-label"));
+      if (!/^(Dark|Light) mode$/.test(next ?? "")) throw new Error("beside " + next);
+      const tabs = await page.getByRole("tablist").first().locator('[role="tab"]').evaluateAll((els) => els.map((e) => e.dataset.tab).join(" "));
+      if (tabs !== "chat pending deliverables") throw new Error("phone tabs " + tabs);
+      const [b, tl] = await Promise.all([btn.boundingBox(), page.getByRole("tablist").first().boundingBox()]);
+      if (b.width < 40 || b.height < 40) throw new Error("button " + b.width + "x" + b.height);
+      if (b.x < tl.x + tl.width) throw new Error("the button overlaps the tabs");
+      await assertNoOverflow(page);
+      await btn.tap();
+      await page.locator('[data-outline="phone"]').waitFor();
+      await T.locator("[data-outline-back]").waitFor();
+      if (await T.locator("[data-outline-expand]").count()) throw new Error("the phone offers Expand");
+      await T.locator("[data-outline-root] textarea").first().waitFor();
+      await page.waitForTimeout(200);
+      if (await page.evaluate(() => document.activeElement?.tagName === "TEXTAREA")) throw new Error("the keyboard opened on entry");
+      if (await T.locator("[data-outline-toolbar]").count()) throw new Error("the toolbar shows while browsing");
+    });
+    await step("phone Outline: a tap on the blank end writes; the toolbar (Outdent, Indent, New item, Up, Down, Send to Lead, Undo, Focus; ≥40px) indents and undoes without taking focus", async () => {
+      await T.locator("[data-append]").tap();
+      await page.waitForFunction(() => document.activeElement?.tagName === "TEXTAREA");
+      await page.keyboard.type("Groceries");
+      await page.keyboard.press("Enter");
+      await page.keyboard.type("Milk");
+      const bar = T.locator("[data-outline-toolbar]");
+      await bar.waitFor();
+      const sizes = await bar.locator("button").evaluateAll((els) => els.map((e) => [e.getAttribute("aria-label"), Math.round(e.getBoundingClientRect().width), Math.round(e.getBoundingClientRect().height)]));
+      const labels = sizes.map((s) => s[0]).join("|");
+      if (labels !== "Outdent|Indent|New item|Move up|Move down|Send to Lead|Undo|Focus") throw new Error("toolbar " + labels);
+      if (sizes.some(([, w, h]) => w < 40 || h < 40)) throw new Error("small targets " + JSON.stringify(sizes));
+      await bar.getByLabel("Indent").tap();
+      if ((await page.evaluate(() => document.activeElement?.value)) !== "Milk") throw new Error("a toolbar tap took the focus");
+      await eqRows(page, ["Groceries", "  Milk"], "after Indent");
+      await bar.getByLabel("Undo").tap();
+      await eqRows(page, ["Groceries", "Milk"], "after Undo");
+      await bar.getByLabel("Indent").tap();
+      await eqRows(page, ["Groceries", "  Milk"], "indented again");
+      await rowOf("Groceries").locator("textarea").tap();
+      await page.waitForFunction(() => document.activeElement?.value === "Groceries");
+      await bar.getByLabel("Focus").tap();
+      await T.locator("[data-hoist]").waitFor();
+      if ((await T.locator("[data-crumbs]").innerText()).replace(/\s+/g, " ").trim() !== "Outline › Groceries") throw new Error("phone crumbs");
+      await T.locator('[data-crumb="outline"]').tap();
+      await T.locator("[data-hoist]").waitFor({ state: "detached" });
+      await assertNoOverflow(page);
+      await page.screenshot({ path: join(out, "outline-phone-390.png") });
+    });
+    await step("phone Outline: every unsent row ends in a ≥40px Send, one tap to the bottom sheet, no keyboard", async () => {
+      await page.evaluate(() => document.activeElement?.blur());
+      await T.locator("[data-outline-toolbar]").waitFor({ state: "detached" });
+      const rows = await T.locator("[data-node]").count(), sends = T.locator("[data-node] [data-send-node]");
+      if ((await sends.count()) !== rows) throw new Error((await sends.count()) + " Send buttons on " + rows + " rows");
+      const sizes = await sends.evaluateAll((els) => els.map((e) => { const r = e.getBoundingClientRect(); return [r.width, r.height, r.right]; }));
+      if (sizes.some(([w, h, right]) => w < 40 || h < 40 || right > 390)) throw new Error("targets " + JSON.stringify(sizes));
+      await rowOf("Milk").locator("[data-send-node]").tap();
+      const panel = page.locator("[data-send-panel]");
+      await panel.waitFor();
+      if (await focusedNode(page) !== null) throw new Error("the row's Send opened the keyboard");
+      await page.screenshot({ path: join(out, "outline-phone-send-390.png") });
+      await page.keyboard.press("Escape");
+      await panel.waitFor({ state: "detached" });
+    });
+    await step("phone Outline: a soft Return (beforeinput insertLineBreak, a bare newline from the IME, Shift held by auto-capitals) and New item split the line; Indent and Outdent keep the focus", async () => {
+      const bar = T.locator("[data-outline-toolbar]"), focused = async (want, what) => { if ((await focusedNode(page)) !== want) throw new Error(what + ": focus on " + JSON.stringify(await focusedNode(page))); };
+      await rowOf("Milk").locator("textarea").tap();
+      await page.keyboard.press("End");
+      // insertLineBreak with no Enter keydown, as a soft keyboard sends it.
+      const cdp = onWebkit ? null : await page.context().newCDPSession(page);
+      const softReturn = () => cdp ? cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Process", windowsVirtualKeyCode: 229, commands: ["insertNewline"] }) : page.keyboard.press("Shift+Enter");
+      await softReturn();
+      await eqRows(page, ["Groceries", "  Milk", "  "], "after insertLineBreak");
+      await focused("", "after insertLineBreak");
+      await page.keyboard.type("Eggs");
+      // The newline already in the text, as an IME commit leaves it.
+      await page.evaluate(() => {
+        const el = document.activeElement;
+        el.value += "\n";
+        el.setSelectionRange(el.value.length, el.value.length);
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "\n" }));
+      });
+      await eqRows(page, ["Groceries", "  Milk", "  Eggs", "  "], "after an inserted newline");
+      await page.keyboard.type("Tea");
+      await page.keyboard.press("Shift+Enter");
+      await eqRows(page, ["Groceries", "  Milk", "  Eggs", "  Tea", "  "], "after Shift+Return");
+      await page.keyboard.type("Jam");
+      await bar.getByLabel("New item").tap();
+      await eqRows(page, ["Groceries", "  Milk", "  Eggs", "  Tea", "  Jam", "  "], "after New item");
+      await focused("", "after New item");
+      await bar.getByLabel("Outdent").tap();
+      await eqRows(page, ["Groceries", "  Milk", "  Eggs", "  Tea", "  Jam", ""], "after Outdent");
+      await bar.getByLabel("Indent").tap();
+      await eqRows(page, ["Groceries", "  Milk", "  Eggs", "  Tea", "  Jam", "  "], "after Indent");
+      await focused("", "after Outdent and Indent");
+    });
+    await step("phone Outline: the toolbar rides above the soft keyboard as the visual viewport shrinks, and settles back", async () => {
+      const bar = T.locator("[data-outline-toolbar]");
+      const bottom = () => bar.evaluate((el) => Math.round(el.getBoundingClientRect().bottom));
+      const rest = await bottom();
+      const keyboard = (h) => page.evaluate((h) => {
+        const vv = window.visualViewport;
+        if (h) Object.defineProperty(vv, "height", { configurable: true, get: () => h }); else delete vv.height;
+        vv.dispatchEvent(new Event("resize"));
+      }, h);
+      await keyboard(500);
+      await page.waitForFunction(() => Math.round(document.querySelector("[data-outline-toolbar]").getBoundingClientRect().bottom) === 500);
+      const line = await page.evaluate(() => document.activeElement.getBoundingClientRect().bottom);
+      if (line > (await bar.boundingBox()).y) throw new Error("the line being written is under the toolbar: " + line);
+      await page.screenshot({ path: join(out, "outline-phone-keyboard-390.png"), clip: { x: 0, y: 0, width: 390, height: 500 } });
+      await keyboard(0);
+      await page.waitForFunction((y) => Math.round(document.querySelector("[data-outline-toolbar]").getBoundingClientRect().bottom) === y, rest);
+    });
+    await step("phone Outline: Send to Lead from the toolbar is a bottom sheet; Queue for idle shows Queued · alpha; Back returns to the tabs with the Chat's draft intact", async () => {
+      await rowOf("Groceries").locator("textarea").tap();
+      await T.locator("[data-outline-toolbar]").getByLabel("Send to Lead").tap();
+      await page.locator("[data-send-panel]").waitFor();
+      await page.keyboard.press("Escape");
+      await page.locator("[data-send-panel]").waitFor({ state: "detached" });
+      if ((await focusedNode(page)) !== "Groceries") throw new Error("closing the sheet lost the line: " + (await focusedNode(page)));
+      await T.locator("[data-outline-toolbar]").getByLabel("Send to Lead").tap();
+      const panel = page.locator("[data-send-panel]");
+      await panel.waitFor();
+      const box = await panel.boundingBox();
+      if (Math.round(box.y + box.height) < 840 || box.width < 380) throw new Error("not a bottom sheet: " + JSON.stringify(box));
+      if ((await panel.locator("[data-context-count]").innerText()).trim() !== "1 node + 4 sub-items") throw new Error("count reads " + (await panel.locator("[data-context-count]").innerText()));
+      await panel.locator("[data-queue]").tap();
+      await panel.waitFor({ state: "detached" });
+      await rowOf("Groceries").locator("[data-queued-pill]").getByText("Queued · alpha").waitFor();
+      if (outlineSends.length) throw new Error("queue sent " + JSON.stringify(outlineSends));
+      await savedOutline(page);
+      await T.locator("[data-outline-back]").tap();
+      await T.waitFor({ state: "detached" });
+      await page.getByRole("tablist").first().waitFor();
+      await page.locator("[data-outline-open] .dot").waitFor();
+      if ((await page.getByLabel("Ask Lead").inputValue()) !== "a phone draft") throw new Error("the phone Chat lost its draft behind the Outline");
+    });
+    await step("phone Outline: one per workspace: beta from the drawer opens beta's own (its pill reads beta, empty); a line written there stays in beta, and alpha's comes back whole", async () => {
+      const texts = async (repo) => (await outlineApi(page, "/api/outline?repo=" + repo)).nodes.map((n) => n.text);
+      const pick = async (repo) => {
+        await page.getByLabel("Open workspaces").tap();
+        const box = page.getByRole("dialog");
+        await box.locator('[data-space="' + repo + '"]').tap();
+        await page.keyboard.press("Escape");
+        await box.waitFor({ state: "detached" });
+      };
+      const alpha = await texts("alpha");
+      await page.locator("[data-outline-open]").tap();
+      const rows = await outlineRows(page);
+      await T.locator('[data-outline-repo="alpha"]').waitFor();
+      await T.locator("[data-outline-back]").tap();
+      await T.waitFor({ state: "detached" });
+      await pick("beta");
+      await page.locator("[data-outline-open]").tap();
+      await T.locator('[data-outline-repo="beta"]').waitFor();
+      await eqRows(page, [""], "beta's outline (one blank line to write in)");
+      await assertNoOverflow(page);
+      await T.locator("[data-append]").tap();
+      await page.waitForFunction(() => document.activeElement?.tagName === "TEXTAREA");
+      await page.keyboard.type("Phone beta");
+      await T.locator("[data-outline-back]").tap();
+      await T.waitFor({ state: "detached" });
+      await pick("alpha");
+      await page.locator("[data-outline-open]").tap();
+      await T.locator('[data-outline-repo="alpha"]').waitFor();
+      await eqRows(page, rows, "alpha after a trip to beta");
+      const end = Date.now() + 3000;
+      while (!(await texts("beta")).includes("Phone beta") && Date.now() < end) await page.waitForTimeout(50);
+      if (JSON.stringify(await texts("beta")) !== '["Phone beta"]') throw new Error("beta holds " + JSON.stringify(await texts("beta")));
+      if (JSON.stringify(await texts("alpha")) !== JSON.stringify(alpha)) throw new Error("alpha changed: " + JSON.stringify(await texts("alpha")));
+      if (outlineSends.length) throw new Error("switching sent " + JSON.stringify(outlineSends));
+    });
+  } finally {
+    await page.context().close();
+    srv.stop(true);
+  }
+};
+
+scenes.copy = async () => {
+  // Two fences, one with what a sloppy copy would lose: indentation, a blank line, shell and HTML metacharacters.
+  const SNIPPET = 'if [ -n "$A" ]; then\n  echo "<b> & </b>"\n\nfi';
+  // Over 1 KB, so the card shows a preview and renders the whole Markdown on Show more.
+  await feed(["reply", "WEB-UI", "--kind", "progress", "-"], "Run this:\n\n```sh\n" + SNIPPET + "\n```\n\n" + "Then report back. ".repeat(80), worker("t9"));
+  // The clipboard is a stub in the page, so both engines record the exact text and can be made to refuse.
+  const clip = (p) => p.addInitScript(() => Object.defineProperty(navigator, "clipboard", { value: { writeText: async (t) => { if (window.__deny) throw new Error("denied"); window.__copied = t; } } }));
+  // The tick lasts 1.5s, less than a loaded run's round-trips can take: the page itself records each change of the
+  // button's state, when it came and which face showed, and the checks read that record.
+  const press = async (btn) => {
+    await btn.evaluate((b) => {
+      const shown = (c) => getComputedStyle(b.querySelector(c)).display !== "none", flips = [];
+      const next = (i) => new Promise((done, fail) => {
+        const seen = () => { if (flips[i]) done(flips[i]); };
+        new MutationObserver(seen).observe(b, { attributes: true, attributeFilter: ["data-copied"] });
+        setTimeout(() => fail(new Error("no state change " + (i + 1))), 10_000);
+      });
+      new MutationObserver(() => flips.push({ at: performance.now(), state: b.dataset.copied ?? null, ok: shown(".copy-ok"), no: shown(".copy-no"), idle: shown(".copy-idle") }))
+        .observe(b, { attributes: true, attributeFilter: ["data-copied"] });
+      b.__on = next(0);
+      b.__off = next(1);
+      b.__off.catch(() => {});
+    });
+    await btn.click();
+    return btn.evaluate((b) => b.__on);
+  };
+  const copies = async (p, btn, want) => {
+    await p.evaluate(() => { window.__copied = null; });
+    const on = await press(btn);
+    same(await p.evaluate(() => window.__copied), want, "clipboard");
+    same([on.state, on.ok, on.idle], ["true", true, false], "the tick");
+    return on;
+  };
+  const reverts = async (btn, on) => {
+    const off = await btn.evaluate((b) => b.__off);
+    if (off.at - on.at < 1400) throw new Error("the tick left too soon: " + Math.round(off.at - on.at) + "ms");
+    same([off.state, off.idle, off.ok], [null, true, false], "the idle face");
+  };
+  const opacity = (btn) => btn.evaluate((b) => getComputedStyle(b).opacity);
+  const until = async (read, want, what) => { const end = Date.now() + 3000; let got = await read(); while (got !== want && Date.now() < end) { await new Promise((r) => setTimeout(r, 50)); got = await read(); } same(got, want, what); };
+  // The tap area: points 19px either side of the face's centre still land on the button.
+  const tappable = async (btn) => {
+    await btn.scrollIntoViewIfNeeded();
+    same(await btn.evaluate((b) => { const r = b.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2; return [[-19, 0], [19, 0], [0, -19], [0, 19]].every(([dx, dy]) => document.elementFromPoint(x + dx, y + dy)?.closest("button") === b); }), true, "40px tap area");
+  };
+
+  for (const [name, opts] of [["desktop", { viewport: { width: 1440, height: 900 }, colorScheme: "light" }], ["phone", { viewport: { width: 390, height: 844 }, colorScheme: "light", isMobile: true, hasTouch: true }]]) {
+    const phone = name === "phone";
+    const page = await open({ ...opts, before: clip });
+    if (phone) await page.locator('[role="tab"][data-tab="chat"]').click();
+    const chatCode = page.locator('section[aria-label="Lead chat"] .code-box').first();
+    await step(name + " Copy: a chat code block copies exactly its code, ticks for ~1.5s, then returns", async () => {
+      await chatCode.locator("pre").waitFor();
+      const btn = chatCode.getByRole("button", { name: "Copy code" });
+      if (phone) { if (!(Number(await opacity(btn)) > 0)) throw new Error("hidden on touch"); await tappable(btn); }
+      else { await page.mouse.move(0, 0); await until(() => opacity(btn), "0", "hidden at rest"); await chatCode.hover(); await until(() => opacity(btn), "1", "revealed on hover"); }
+      const on = await copies(page, btn, "loomr brief --repo alpha");
+      await page.screenshot({ path: join(out, name + "-copy-chat.png") });
+      await reverts(btn, on);
+      await assertNoOverflow(page);
+    });
+    await step(name + " Copy: a refusing clipboard shows a cross, with no error", async () => {
+      const btn = chatCode.getByRole("button", { name: "Copy code" });
+      await page.evaluate(() => { window.__deny = true; });
+      const on = await press(btn);
+      same([on.state, on.no, on.idle], ["failed", true, false], "the cross");
+      await page.evaluate(() => { window.__deny = false; });
+    });
+    await step(name + " Copy: a thread body's block keeps every character; its evidence command copies without the prompt", async () => {
+      await page.locator('[role="tab"][data-tab="deliverables"]').first().click();
+      const card = page.locator('[data-stream-card="WEB-UI"]');
+      await card.getByRole("button", { name: /^Show more/ }).first().click();
+      const code = card.locator(".code-box").first();
+      await code.scrollIntoViewIfNeeded();
+      await copies(page, code.getByRole("button", { name: "Copy code" }), SNIPPET);
+      await card.locator("[data-history-toggle]").click();
+      const cmd = card.locator("[data-evidence] [data-cmd]").first();
+      await cmd.scrollIntoViewIfNeeded();
+      if (phone) await tappable(cmd.getByRole("button", { name: "Copy command" }));
+      else await cmd.hover();
+      await copies(page, cmd.getByRole("button", { name: "Copy command" }), "bun run build");
+      await assertNoOverflow(page);
+      await page.screenshot({ path: join(out, name + "-copy-thread.png") });
+    });
+    await page.context().close();
+
+    cardsReset();
+    cardLog.card = { kind: "approval", request: "toolu_p", title: CARD_P.title, command: CARD_P.command, tool: "Bash" };
+    cardLog.rows = [...cardsBase(), { id: "cp0", k: "perm", ts: 4, text: CARD_P.title, perm: { ...CARD_P, toolUseId: "toolu_p0", state: "resolved" } }, { id: "cp1", k: "perm", ts: 5, text: CARD_P.title, perm: { ...CARD_P } }];
+    const chatPage = await open({ ...opts, url: baseCards, before: clip });
+    if (phone) await chatPage.locator('[role="tab"][data-tab="chat"]').click();
+    await step(name + " Copy: the Lead's approval command and a settled tool line copy the raw command", async () => {
+      const card = chatPage.locator('[data-lead-card="approval"]');
+      await copies(chatPage, card.getByRole("button", { name: "Copy command" }), CARD_P.command);
+      const line = chatPage.locator('[data-row="perm"]').first();
+      await line.hover();
+      await copies(chatPage, line.getByRole("button", { name: "Copy command" }), CARD_P.command);
+      await assertNoOverflow(chatPage);
+      await chatPage.screenshot({ path: join(out, name + "-copy-command.png") });
+    });
+    await chatPage.context().close();
+  }
 };
 
 try {

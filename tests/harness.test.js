@@ -1,7 +1,8 @@
 // scripts/harness.sh in a sealed sandbox: a throwaway git repo with a bare origin, HOME and PATH of its own, shims for bun,
 // gh, loomr and launchctl, and a loopback server that answers GET only (HEAD / is 404, as cli/serve.js does). Nothing here
 // reaches the real repo, feed, service, GitHub or gh account. Each fault must stop the run at its own stage, in <= 2 KB,
-// with nothing after it having run. The last tests tie the script to the real files it names, so a rename breaks here.
+// with nothing after it having run. The bun shim hands cli/policy.js to the real bun and the real classifier, so the
+// tiers here are the ones a real ship gets. The last tests tie the script to the real files it names.
 import { test as bunTest, expect, afterAll } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,6 +21,7 @@ const bytes = (s) => Buffer.byteLength(s);
 const SHIMS = {
   bun: '#!/bin/sh\n' +
     'echo "bun $*" >> "$BOX/calls"\n' +
+    'case "$1" in */cli/policy.js) [ "$FAULT" != policy ] || { echo "fatal: bad revision"; exit 1; }; shift; exec "$REAL_BUN" "$POLICY" "$@" ;; esac\n' +
     'case "$1 $2" in\n' +
     '"install --frozen-lockfile") mkdir -p node_modules/.bin; : > node_modules/.bin/vite ;;\n' +
     '"run build")\n' +
@@ -30,7 +32,7 @@ const SHIMS = {
     '  env > "$BOX/test-env"\n' +
     '  [ "$FAULT" != silent ] || exit 0\n' +
     '  if [ "$FAULT" = test ]; then\n' +
-    '    i=0; while [ $i -lt 400 ]; do echo "(pass) 通过的用例 $i: access denied is handled"; i=$((i+1)); [ $i != 200 ] || echo "(fail) CULPRIT 失败的用例"; done\n' +
+    '    i=0; while [ $i -lt 400 ]; do echo "(pass) passed ✓→é case $i: access denied is handled"; i=$((i+1)); [ $i != 200 ] || echo "(fail) CULPRIT failed ✗→ü case"; done\n' +
     '    printf " 400 pass\\n 1 fail\\n"; exit 1\n' +
     '  fi\n' +
     '  [ "$FAULT" != stray ] || echo stray >> web/src.txt\n' +
@@ -71,8 +73,10 @@ function sandbox() {
   write(join(repo, ".gitignore"), "node_modules/\n");
   write(join(repo, "install.sh"), '#!/bin/sh\necho "install.sh" >> "$BOX/calls"\n[ "$FAULT" != install ]\n', 0o755);
   write(join(repo, "web/package.json"), "{}\n"); write(join(repo, "web/bun.lock"), "{}\n"); write(join(repo, "web/smoke.js"), "\n");
-  write(join(repo, "web/src.txt"), "one\n"); write(join(repo, "web/dist/index.html"), "page one\n");
+  write(join(repo, "web/src.txt"), "one\n"); write(join(repo, "web/dist/index.html"), "page one\n"); write(join(repo, "tests/public-surface.test.js"), "\n");
   git(root, "init", "-q", "-b", "main", repo); git(repo, "add", "."); git(repo, "commit", "-qm", "local first");
+  // HEAD's own change, what a ship without --merge classifies, is code: standard tier.
+  write(join(repo, "cli/app.js"), "\n"); git(repo, "add", "."); git(repo, "commit", "-qm", "local second");
   // origin/main has its own history and the same tree, like the public repo.
   git(root, "init", "-q", "--bare", "-b", "main", origin); git(repo, "remote", "add", "origin", origin);
   git(repo, "push", "-q", "origin", git(repo, "commit-tree", "HEAD^{tree}", "-m", "public first") + ":refs/heads/main");
@@ -93,6 +97,14 @@ function sandbox() {
       git(wt, "commit", "-qam", "feat: " + text);
       return wt;
     },
+    // A finished worker whose one commit writes files: {path: text}.
+    branchWith(name, files) {
+      const wt = join(root, "wt-" + name);
+      git(repo, "worktree", "add", "-q", "-b", name, wt);
+      for (const [p, text] of Object.entries(files)) write(join(wt, p), text, p.endsWith(".sh") ? 0o755 : undefined);
+      git(wt, "add", "."); git(wt, "commit", "-qm", "change " + Object.keys(files).join(" "));
+      return wt;
+    },
     state: () => ({
       head: git(repo, "rev-parse", "HEAD"), status: git(repo, "status", "--porcelain"), branches: git(repo, "branch", "--format=%(refname)"),
       worktrees: git(repo, "worktree", "list", "--porcelain"), origin: git(origin, "rev-parse", "main"), gh: b.ghUser(), page: readFileSync(join(root, "served.html"), "utf8"),
@@ -100,7 +112,7 @@ function sandbox() {
     async run(args, extra = {}) {
       writeFileSync(join(root, "calls"), "");
       const p = Bun.spawn([HARNESS, ...args], { cwd: root, stdout: "pipe", stderr: "pipe", env: {
-        ...env, LOOMR_ROOT: repo, LOOMR_LIVE_URL: server.url.href, LOOMR_LIVE_WAIT: "1", LOOMR_LOG_BASE: root, LOOMR_PUSH_URL: origin, LOOMR_PUSH_USER: "publisher", ...extra,
+        ...env, REAL_BUN: process.execPath, POLICY: join(REPO, "cli/policy.js"), LOOMR_ROOT: repo, LOOMR_LIVE_URL: server.url.href, LOOMR_LIVE_WAIT: "1", LOOMR_LOG_BASE: root, LOOMR_PUSH_URL: origin, LOOMR_PUSH_USER: "publisher", ...extra,
       } });
       const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
       return { code, out, err };
@@ -128,8 +140,10 @@ function expectRed(b, r, stage, breach, code = 1) {
   expect(r.code).toBe(code);
   expect(r.out).toBe("");
   expect(bytes(r.out + r.err)).toBeLessThanOrEqual(2048);
-  // A broken contract says how the harness evolves; a typo in the arguments does not need to.
-  expect(/^next: .*scripts\/harness\.sh and tests\/harness\.test\.js in one commit, then rerun/m.test(r.err)).toBe(stage !== "arguments");
+  // A broken contract says how the harness evolves; a typo in the arguments does not need to; a critical change needs a human.
+  const refused = /^breach: critical change: /m.test(r.err);
+  expect(/^next: .*scripts\/harness\.sh and tests\/harness\.test\.js in one commit, then rerun/m.test(r.err)).toBe(stage !== "arguments" && !refused);
+  expect(/^next: .*--ack-critical/m.test(r.err)).toBe(refused);
   expect(r.err).not.toContain("�");
   expectClean(b);
 }
@@ -215,7 +229,7 @@ test("a committed web/dist that the sources no longer build stops at build", asy
 test("fault 2: a failing test is named out of a long log, the merge is undone and nothing is installed", async () => {
   const b = sandbox(); b.branch("feat", "two");
   const before = b.state(), r = await b.run(["ship", "--merge", "feat", "--retire", "--push"], { FAULT: "test" });
-  expectRed(b, r, "test", /\(fail\) CULPRIT 失败的用例/);
+  expectRed(b, r, "test", /\(fail\) CULPRIT failed ✗→ü case/);
   expect(r.err).toContain("undone: merge");
   expect(r.err).not.toMatch(/^\d+:\(pass\)/m);
   const log = r.err.match(/^log: (.+)$/m)[1];
@@ -243,7 +257,7 @@ test("fault 3: HTTP 200 with other bytes stops at live, before retire and push",
 test("fault 4: a missing dependency, a missing path or a bad argument exits 2 before anything runs", async () => {
   const b = sandbox();
   for (const [args, breach] of [
-    [[], /unknown command: \(none\)/], [["deploy"], /unknown command: deploy/], [["check", "--push"], /unknown argument for check: --push/],
+    [[], /unknown command: \(none\)/], [["deploy"], /unknown command: deploy/], [["check", "--push"], /unknown argument for check: --push/], [["check", "--ack-critical"], /unknown argument for check: --ack-critical/],
     [["ship", "--merge"], /--merge needs a value/], [["ship", "--merge", "--push"], /--merge needs a value/], [["ship", "--head", "abc1234"], /--head goes with --retire/],
   ]) expectRed(b, await b.run(args), "arguments", breach, 2);
   expectRed(b, await b.run(["check"], { LOOMR_ROOT: "/nowhere" }), "arguments", /no such directory: LOOMR_ROOT=\/nowhere/, 2);
@@ -331,6 +345,57 @@ test("a second ship is refused while one runs; a lock left by a dead one is take
   expectGreen(await b.run(["ship"]), "ship"); expectClean(b);
 }, 30000);
 
+// --- policy: the tier the real cli/policy.js gives picks the gate ----------------------------------------------------------
+const FULL = ["bun install --frozen-lockfile", "bun run build", "bun web/smoke.js"];
+const bunCalls = (b) => b.calls().filter((c) => c.startsWith("bun ")).map((c) => c.split(" --outDir")[0].replace(/^bun \S*\/cli\/policy\.js/, "bun policy"));
+
+test("policy docs: a docs-only branch ships through the fast gate, with no build, full suite or smoke, and still retires", async () => {
+  const b = sandbox(), wt = b.branchWith("notes", { "README.md": "# hello\n", "docs/guide.md": "how\n", "preview.png": "png\n" });
+  const tip = b.git(wt, "rev-parse", "HEAD"), r = await b.run(["ship", "--merge", "notes", "--retire"]);
+  expectGreen(r, "ship"); expectClean(b);
+  expect(r.out).toMatch(/^policy +docs: every path is docs$/m);
+  expect(bunCalls(b)).toEqual(["bun policy --base HEAD --head refs/heads/notes", "bun test --timeout 30000 tests/public-surface.test.js"]);
+  for (const later of ["install.sh", "launchctl kickstart", "loomr verify --repo loomr --head " + tip]) expect(ran(b, later)).toBe(true);
+  expect(b.state()).toMatchObject({ head: tip, status: "", branches: "refs/heads/main", page: "page one\n" });
+}, 30000);
+
+test("policy standard: docs mixed with code, or HEAD's own code commit without --merge, run the full check", async () => {
+  const b = sandbox(); b.branchWith("mixed", { "README.md": "# hi\n", "cli/feed.js": "\n" });
+  const r = await b.run(["ship", "--merge", "mixed"]);
+  expectGreen(r, "ship");
+  expect(r.out).toMatch(/^policy +standard: code paths changed$/m);
+  for (const c of [...FULL, "bun test --timeout 30000 --parallel=8"]) expect(bunCalls(b)).toContain(c);
+  const own = await b.run(["ship"]);
+  expectGreen(own, "ship");
+  expect(bunCalls(b)[0]).toMatch(/^bun policy --base [0-9a-f]{40} --head HEAD$/);
+  expect(own.out).toMatch(/^policy +standard/m);
+}, 30000);
+
+for (const path of ["cli/guard.js", "install.sh", "scripts/harness.sh"]) {
+  test("policy critical: a branch touching " + path + " is refused before the merge without --ack-critical, and ships with it", async () => {
+    const b = sandbox(), wt = b.branchWith("risky", { [path]: '#!/bin/sh\necho "install.sh" >> "$BOX/calls"\n', "README.md": "# why\n" });
+    const tip = b.git(wt, "rev-parse", "HEAD"), before = b.state();
+    const r = await b.run(["ship", "--merge", "risky", "--retire"]);
+    expectRed(b, r, "policy", new RegExp("critical change: " + path.replace(".", "\\.") + " is in the critical set\\. ship refuses it without --ack-critical"), 2);
+    expect(b.state()).toEqual(before);
+    expect(b.calls()).toEqual(["bun " + join(b.repo, "cli/policy.js") + " --base HEAD --head refs/heads/risky"]);
+
+    const ok = await b.run(["ship", "--merge", "risky", "--ack-critical", "--retire"]);
+    expectGreen(ok, "ship"); expectClean(b);
+    expect(ok.out).toMatch(new RegExp("^policy +critical: " + path.replace(".", "\\.") + " is in the critical set; acknowledged by --ack-critical$", "m"));
+    for (const c of [...FULL, "bun test --timeout 30000 --parallel=8"]) expect(bunCalls(b)).toContain(c);
+    expect(b.state()).toMatchObject({ head: tip, branches: "refs/heads/main" });
+  }, 30000);
+}
+
+test("policy: a classifier that fails stops ship at policy, before the merge", async () => {
+  const b = sandbox(); b.branch("feat", "two");
+  const before = b.state();
+  expectRed(b, await b.run(["ship", "--merge", "feat"], { FAULT: "policy" }), "policy", /cli\/policy\.js could not classify the change \(exit 1\)[^]*bad revision/);
+  expect(b.state()).toEqual(before);
+  expect(ran(b, "bun install")).toBe(false);
+}, 30000);
+
 // --- against the real repo: what the script names must still be there --------------------------------------------------
 const real = (p) => readFileSync(join(REPO, p), "utf8");
 
@@ -345,6 +410,8 @@ test("no rot: every path the script requires exists, and the repo still honours 
   expect(real("cli/feed.js")).toContain("v.port === undefined ? 4200");
   expect(real("cli/feed.js")).toMatch(/loomr verify --repo <r> --head <h> \(--cmd <c> --exit <n> .*--summary <s>\] \[--retire\]/);
   expect(real("cli/retire.js")).toContain('kept: "kept", partial: "partial"');
+  expect(script).toContain('bun "$ROOT/cli/policy.js"');
+  expect(existsSync(join(REPO, "cli/policy.js"))).toBe(true);
 });
 
 test("no rot: it parses under macOS /bin/bash 3.2 and its help names every flag it takes", () => {

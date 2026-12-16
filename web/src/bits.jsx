@@ -1,9 +1,10 @@
-import { For, Show, createSignal, omit, untrack } from "solid-js";
+import { For, Show, createRenderEffect, createSignal, omit, untrack } from "solid-js";
 import { micromark } from "micromark";
 import { gfm, gfmHtml } from "micromark-extension-gfm";
 import { ChevronDown, ChevronUp, CornerDownLeft, SquareTerminal } from "./icons.jsx";
 import { cn } from "./ui.jsx";
 import { composing } from "./orch.js";
+import { addCopyButtons } from "./copy.jsx";
 
 const TERM_RE = /^[a-zA-Z0-9_-]{1,32}$/;
 const displayLen = (s) => [...String(s ?? "")].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2ff ? 2 : 1), 0);
@@ -21,7 +22,11 @@ export const renderMarkdown = (text) => {
   }
   return html;
 };
-export const Markdown = (props) => <div class={cn("md", props.class)} innerHTML={renderMarkdown(props.text)} />;
+export function Markdown(props) {
+  const el = <div class={cn("md", props.class)} />;
+  createRenderEffect(() => renderMarkdown(props.text), (html) => { el.innerHTML = html; addCopyButtons(el); });
+  return el;
+}
 export const Mono = (props) => {
   const rest = omit(props, "class");
   return <span class={cn("font-mono text-[11px] tabular-nums text-dim", props.class)} {...rest} />;

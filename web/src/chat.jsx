@@ -2,6 +2,7 @@ import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onSet
 import { ArrowDown, ArrowUp, Check, ChevronLeft, ChevronRight, CircleAlert, ImagePlus, MessagesSquare, Quote, RotateCw, SquarePen, X } from "./icons.jsx";
 import { Button, Dialog, Modal, ScrollArea, Select, cn } from "./ui.jsx";
 import { Markdown } from "./bits.jsx";
+import { CopyButton } from "./copy.jsx";
 import { ChatPending } from "./work.jsx";
 import { mergeQuoteText } from "../../mods/loomr-flockbook/pure.js";
 import { ATTACH_MAX, PICS_SHOWN, attachError, bareName, chatMode, composing, imageCount, imagesLabel, orchAgent, orchKind, orchNames, orchNote, orchStale, picsOf, quietDetail, quietText, sharedKind, withPending, withoutPaths } from "./orch.js";
@@ -317,7 +318,10 @@ function LeadCard(props) {
           {kick("Approval", c().tool && c().title !== c().tool ? c().tool : null)}
           <h3 class="card-title">{c().title || (c().tool ? c().tool + " wants to run" : "Approval needed")}</h3>
           <Show when={c().command}>
-            <pre data-lead-command class="mt-2.5 max-h-40 min-w-0 overflow-auto rounded-[10px] bg-fill px-3 py-2 font-mono text-[12px] leading-[1.6] whitespace-pre-wrap break-all text-ink">{c().command}</pre>
+            <div class="code-box mt-2.5">
+              <pre data-lead-command class="max-h-40 min-w-0 overflow-auto rounded-[10px] bg-fill py-2 pr-10 pl-3 font-mono text-[12px] leading-[1.6] whitespace-pre-wrap break-all text-ink">{c().command}</pre>
+              <CopyButton what="command" text={() => c().command} />
+            </div>
           </Show>
           <div class="mt-3 mb-1 flex min-w-0 flex-wrap items-center gap-2">
             <Show when={sent()}><span data-lead-sent class="min-w-0 text-[12.5px] text-ink-3">Answer sent. Waiting for the agent.</span></Show>
@@ -424,6 +428,7 @@ function CardRow(props) {
       <Match when={true}>
         <div data-row="perm" data-state={rowState(r()) ?? "settled"} class="flex min-w-0 items-center gap-2 text-[12.5px] text-ink-3" title={permLine(r()).command || undefined}>
           <Check class="size-3.5 shrink-0 text-ink-4" /><span class="min-w-0 truncate">{permLine(r()).title}<Show when={permLine(r()).command}><span class="font-mono text-[11.5px] text-ink-4"> · {permLine(r()).command}</span></Show></span>
+          <Show when={permLine(r()).command}><CopyButton what="command" text={() => permLine(r()).command} /></Show>
         </div>
       </Match>
     </Switch>

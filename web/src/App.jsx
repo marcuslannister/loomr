@@ -1,18 +1,21 @@
 import { For, Show, createEffect, createMemo, createSignal, onSettled, untrack } from "solid-js";
-import { Check, FolderGit2, Layers, Menu, Moon, PanelLeftOpen, Search, Sun, X } from "./icons.jsx";
-import { clip, quoteTextFor } from "../../mods/spec01-panel/panel.js";
+import { Check, FolderGit2, Layers, ListTree, Menu, Moon, PanelLeftOpen, Search, Sun, X } from "./icons.jsx";
+import { clip, quoteTextFor, taskStatus } from "../../mods/spec01-panel/panel.js";
 import { Drawer, ScrollArea, Select, Skeleton, TabsList, TabsTrigger, cn } from "./ui.jsx";
 import { Chat } from "./chat.jsx";
 import { Deliverables, Pending, TerminalSheet, livePending } from "./work.jsx";
 import { REPO_RE, Sidebar, WorkerView } from "./herd.jsx";
-import { api, copyText, createChat, createFeed, createMedia, createOrch, createOrchs, createSnooze, createTheme } from "./data.js";
+import { api, copyText, createChat, createFeed, createMedia, createOrch, createOrchs, createOutline, createSnooze, createTheme } from "./data.js";
+import { OUTLINE_KEYS, Outline } from "./outline.jsx";
 import { leadsOf, readSide, writeSide } from "./rail.js";
 import { createTree } from "./tree.js";
 import { createScroller } from "./scroll.js";
 
-// Same mental model as Herdr's right column: Inbox | Threads on a desk, Chat joins them as a third tab on a phone.
+// Same mental model as Herdr's right column: Inbox | Threads | Outline on a desk; on a phone Chat joins Inbox | Threads, and
+// the Outline is a view of its own behind the top bar's Outline button.
 const TABS = ["chat", "pending", "deliverables"];
-const TAB_LABEL = { chat: "Chat", pending: "Inbox", deliverables: "Threads" };
+const DESK_TABS = ["pending", "deliverables", "outline"];
+const TAB_LABEL = { chat: "Chat", pending: "Inbox", deliverables: "Threads", outline: "Outline" };
 const ALL = "__all__";
 // An answered card stays out of Inbox until the feed stops listing it as blocked (or this long has passed).
 const ANSWER_HOLD_MS = 60_000;
@@ -37,7 +40,7 @@ export default function App() {
   // The object matches no rail row, and the thread it names is the one that was clicked, whoever else ran on that terminal id.
   const [focus, setFocus] = createSignal(null);
   const tree = createTree({ feed, chat, orch, orchs: createOrchs(), focus, setFocus, valid: (r) => REPO_RE.test(r) });
-  const [tab, setTabState] = createSignal(TABS.find((t) => location.hash === "#" + t || localStorage.getItem("loomr.tab") === t) ?? "pending");
+  const [tab, setTabState] = createSignal([...TABS, "outline"].find((t) => location.hash === "#" + t || localStorage.getItem("loomr.tab") === t) ?? "pending");
   const setTab = (t) => { localStorage.setItem("loomr.tab", t); setTabState(t); };
   const [q, setQ] = createSignal(""), [peek, setPeek] = createSignal(null), [bodies, setBodies] = createSignal({});
   // sending: the threads (or terminal ids) with a send on its way. One per target: a send to A never holds B.
@@ -48,6 +51,31 @@ export default function App() {
   const drafts = {};
   let started = false;
   const d = () => feed.data();
+
+  // The Outline: on a desk a right-rail tab, or expanded into the middle column (720px; the Chat stays mounted behind it); on a
+  // phone a view of its own. One per workspace: it follows the active one (the scope; under All the Chat's project; else the
+  // first repo), as Inbox and Threads do. Every feed update re-reads it, so a line the idle pull sent shows as sent.
+  const outline = createOutline(() => feed.repo() || chat.repo || feed.all()?.repos?.[0]?.repo || "");
+  const [expanded, setExpandedState] = createSignal(localStorage.getItem("loomr.outline.expand") === "1");
+  const setExpanded = (on) => { localStorage.setItem("loomr.outline.expand", on ? "1" : "0"); setExpandedState(on); };
+  // phoneOutline: the phone's Outline view is open. autofocus: the human opened the Outline (not a reload landing on its tab).
+  const [phoneOutline, setPhoneOutline] = createSignal(false), [autofocus, setAutofocus] = createSignal(false);
+  let outlineHandle = null;
+  const closeOutline = () => { outline.save(); setPhoneOutline(false); };
+  // Expanding moves the Outline out of the rail, which falls back to Inbox; docking puts it back in the rail as its tab.
+  const expandOutline = (on) => {
+    setAutofocus(true);
+    if (on) { if (tab() === "outline") setTab("pending"); setExpanded(true); }
+    else { setExpanded(false); setTab("outline"); }
+  };
+  // ⌘⇧D: to the Outline, wherever it is, with the keys in it.
+  const jumpOutline = () => {
+    setAutofocus(true);
+    if (!wide()) { setPhoneOutline(true); return; }
+    if (!expanded() && tab() !== "outline") return setTab("outline");
+    outlineHandle?.focus();
+  };
+  createEffect(() => feed.all(), (all) => { if (all) outline.refresh(); });
 
   // First Chat project: the remembered one, else the scoped repo; under All, the first repo with a live Herdr agent, a real Lead first.
   createEffect(d, (data) => {
@@ -61,6 +89,12 @@ export default function App() {
   });
   onSettled(() => {
     const key = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && (e.code === "KeyD" || e.key === "d" || e.key === "D")) {
+        if (document.querySelector('[aria-modal="true"]')) return;
+        e.preventDefault();
+        return jumpOutline();
+      }
       if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
       const el = document.activeElement;
       if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) || document.querySelector('[aria-modal="true"]')) return;
@@ -160,13 +194,17 @@ export default function App() {
   const threads = () => d()?.threads ?? [], events = () => d()?.events ?? {};
   const pending = createMemo(() => livePending(threads(), snz.map(), Date.now(), answered()).length);
   const away = () => (d()?.repos ?? []).filter((r) => r.repo !== feed.repo()).reduce((n, r) => n + r.blocked, 0);
-  const wtab = () => (wide() && tab() === "chat" ? "pending" : tab());
+  // rail: the desk's right-rail tab (Chat lives in the middle; an expanded Outline too). wtab: the board shown, Inbox or Threads.
+  const rail = () => (tab() === "chat" || (tab() === "outline" && expanded()) ? "pending" : tab());
+  const wtab = () => (tab() === "outline" || (wide() && tab() === "chat") ? "pending" : tab());
+  const railOutline = () => wide() && rail() === "outline";
   // Inbox and Threads each keep their own reading position per project (a tab switch, a trip to Chat and back).
   const board = createScroller(() => wtab() + ":" + (feed.repo() || ""));
   const Trigger = (p) => (
-    <TabsTrigger value={p.t} active={(p.desk ? wtab() : tab()) === p.t} onSelect={setTab} class={p.class}>
+    <TabsTrigger value={p.t} active={(p.desk ? rail() : wtab()) === p.t} onSelect={(t) => (t !== "outline" ? setTab(t) : expanded() ? expandOutline(false) : (setAutofocus(true), setTab(t)))} class={p.class}>
       <span class="whitespace-nowrap">{TAB_LABEL[p.t]}</span>
       <Show when={p.t === "pending" && pending()}><span class="seg-n inline-flex items-center gap-1"><span class="dot red" />{pending()}</span></Show>
+      <Show when={p.t === "outline" && outline.queued()}><span class="dot hollow" aria-label={outline.queued() + " queued"} /></Show>
     </TabsTrigger>
   );
   const expandBtn = () => (
@@ -174,6 +212,9 @@ export default function App() {
       <button type="button" class="icon-btn -ml-1 mr-1" onClick={() => setSide(true)} aria-label="Expand sidebar" aria-expanded="false" title="Expand sidebar"><PanelLeftOpen /></button>
     </Show>
   );
+  // The desk's columns: sidebar? | middle (the Chat, a worker, or the expanded Outline) | right rail.
+  const cols = () => (sideOpen() ? 3 : 2);
+  const grid = () => (sideOpen() ? "grid-cols-[clamp(224px,17.5vw,252px)_minmax(0,1fr)_clamp(360px,30vw,428px)]" : "grid-cols-[minmax(0,1fr)_clamp(360px,36vw,420px)]");
   const chatThreads = createMemo(() => (feed.all()?.threads ?? []).filter((t) => t.repo === chat.repo));
   const chatView = () => <Chat chat={chat} orch={orch} threads={chatThreads()} events={feed.all()?.events ?? {}} act={act} repos={d()?.repos ?? []} label={tree.label} quote={quote()} onQuoted={() => setQuote(null)} lead={expandBtn()} phone={!wide()} picker={wide() && !sideOpen()} />;
   const center = () => <Show when={focus()} keyed fallback={chatView()}>{(f) => <WorkerView id={f.id ?? f} thread={f.thread} data={feed.all()} onBack={() => setFocus(null)} act={act} lead={expandBtn()} />}</Show>;
@@ -185,6 +226,37 @@ export default function App() {
     </button>
   );
   const sidebar = (extra) => <Sidebar data={feed.all()} scoped={d()} error={feed.error()} repo={feed.repo()} chat={chat} orch={orch} tree={tree} {...extra} />;
+  const outlineBtn = () => (
+    <button type="button" data-outline-open class="icon-btn max-lg:size-10" onClick={() => jumpOutline()} aria-label="Outline" title={"Outline \u00b7 " + OUTLINE_KEYS}>
+      <span class="relative flex"><ListTree /><Show when={outline.queued()}><span class="dot hollow absolute -top-0.5 -right-1" /></Show></span>
+    </button>
+  );
+  // A thread chip in the Outline opens that thread where the human reads threads: its agent (or its settled history) in the
+  // middle column on a desk (an expanded Outline docks to make room), its Inbox card (blocked) or its row in Threads on a phone.
+  const openThread = (t) => {
+    if (!wide()) {
+      closeOutline();
+      if (taskStatus(t).tone === "blocked") return act.toInbox(t);
+      setFocus(null); setTab("deliverables"); setQ(t.thread);
+      return;
+    }
+    if (expanded()) expandOutline(false);
+    if (feed.repo() && feed.repo() !== t.repo) tree.scope(t.repo);
+    const live = t.terminal && (feed.all()?.terminals ?? []).some((x) => x.id === t.terminal && x.status !== "gone");
+    setFocus(live ? t.terminal : { id: t.terminal || t.thread, thread: t.thread });
+  };
+  const openLead = (repo, terminal) => {
+    if (!wide()) closeOutline();
+    else if (expanded()) expandOutline(false);
+    setFocus(null);
+    tree.pickOrch(repo, terminal || null);
+    if (!wide()) setTab("chat");
+  };
+  const outlineRepos = () => (feed.all()?.repos ?? []).map((r) => ({ value: r.repo, label: tree.label(r.repo) }));
+  const outlineView = (mode, lead) => (
+    <Outline store={outline} threads={feed.all()?.threads ?? []} repos={outlineRepos()} label={tree.label} mode={mode} onExpand={expandOutline} onClose={closeOutline}
+      onOpenThread={openThread} onOpenLead={openLead} lead={lead} autofocus={autofocus()} handle={(h) => (outlineHandle = h)} />
+  );
 
   const Board = () => (
     <>
@@ -217,31 +289,38 @@ export default function App() {
   return (
     <div class="flex h-dvh w-full max-w-full min-w-0 flex-col overflow-hidden overflow-x-hidden bg-canvas pt-[env(safe-area-inset-top)]">
       <Show when={wide()} fallback={
-        <div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden overflow-x-hidden">
-          <div class="flex h-13 min-w-0 shrink-0 items-center gap-2 px-3">
+        <>
+        <Show when={phoneOutline()}><div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden overflow-x-hidden rounded-t-[16px] bg-sheet">{outlineView("phone")}</div></Show>
+        {/* Behind the Outline the phone's own view stays mounted (a half-written message, its scroll), only hidden. */}
+        <div class={cn("flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden overflow-x-hidden", phoneOutline() && "hidden")}>
+          <div class="flex h-13 min-w-0 shrink-0 items-center gap-1.5 px-1.5">
             <button type="button" aria-label="Open workspaces" title="Workspaces" onClick={() => setDrawer(true)}
-              class="flex h-10 min-w-0 flex-[1_1_auto] cursor-pointer items-center gap-2 rounded-[10px] px-1.5 text-left text-[14px] font-[620] text-ink transition-colors hover:bg-soft">
+              class="flex h-10 min-w-0 flex-[1_1_auto] cursor-pointer items-center gap-1.5 rounded-[10px] px-1.5 text-left text-[14px] font-[620] text-ink transition-colors hover:bg-soft">
               <span class="relative flex shrink-0"><Menu class="size-[18px] text-ink-2" /><Show when={(d()?.repos ?? []).some((r) => r.blocked > 0)}><span class="dot red absolute -top-0.5 -right-1" /></Show></span>
               <span data-here class="min-w-0 truncate" title={here()}>{here()}</span>
             </button>
-            <TabsList class="shrink-0">{TABS.map((t) => <Trigger t={t} />)}</TabsList>
-            <div class="flex flex-[1_0_2.5rem] justify-end">{themeBtn()}</div>
+            <TabsList class="shrink-0 [&_.seg-btn]:!gap-1 [&_.seg-btn]:!px-2">{TABS.map((t) => <Trigger t={t} />)}</TabsList>
+            <div class="-mr-1 flex flex-[1_0_auto] justify-end">{outlineBtn()}{themeBtn()}</div>
           </div>
           <Show when={tab() === "chat"} fallback={<Board />}>
             <div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden rounded-t-[16px] bg-sheet shadow-[var(--shadow)]">{center()}</div>
           </Show>
         </div>
+        </>
       }>
-        <div data-cols={sideOpen() ? 3 : 2} class={cn("grid min-h-0 flex-1 overflow-hidden py-2 pr-2", sideOpen() ? "grid-cols-[clamp(224px,17.5vw,252px)_minmax(0,1fr)_clamp(360px,30vw,428px)]" : "grid-cols-[minmax(0,1fr)_clamp(360px,36vw,420px)] pl-2")}>
+        <div data-cols={cols()} data-outline-mode={expanded() ? "center" : railOutline() ? "rail" : undefined} class={cn("grid min-h-0 flex-1 overflow-hidden py-2 pr-2", grid(), !sideOpen() && "pl-2")}>
           <Show when={sideOpen()}>{sidebar({ class: "pt-2 pr-2.5 pl-3", onCollapse: () => setSide(false) })}</Show>
-          <main class="sheet flex min-h-0 min-w-0 flex-col overflow-hidden overflow-x-hidden">{center()}</main>
+          <main class="sheet flex min-h-0 min-w-0 flex-col overflow-hidden overflow-x-hidden">
+            <Show when={expanded()}>{outlineView("center", expandBtn())}</Show>
+            <div class={cn("flex min-h-0 min-w-0 flex-1 flex-col", expanded() && "hidden")}>{center()}</div>
+          </main>
           <div class="flex min-h-0 min-w-0 flex-col overflow-hidden pl-1">
             <div class="flex h-13 min-w-0 shrink-0 items-center gap-2 px-3">
-              <TabsList class="shrink-0">{TABS.slice(1).map((t) => <Trigger t={t} desk />)}</TabsList>
-              <Show when={!sideOpen()}><ScopeSelect feed={feed} label={tree.label} onPick={tree.scope} class="max-w-40 min-w-0" /></Show>
+              <TabsList class="shrink-0">{DESK_TABS.map((t) => <Trigger t={t} desk />)}</TabsList>
+              <Show when={!sideOpen() && !railOutline()}><ScopeSelect feed={feed} label={tree.label} onPick={tree.scope} class="max-w-40 min-w-0" /></Show>
               <div class="ml-auto flex shrink-0 items-center">{themeBtn()}</div>
             </div>
-            <Board />
+            <Show when={railOutline()} fallback={<Board />}>{outlineView("rail")}</Show>
           </div>
         </div>
       </Show>
