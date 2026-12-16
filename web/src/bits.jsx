@@ -16,7 +16,9 @@ export const renderMarkdown = (text) => {
   const src = String(text ?? "");
   let html = MD_CACHE.get(src);
   if (html == null) {
-    html = micromark(src, { extensions: [gfm()], htmlExtensions: [gfmHtml()] }).replace(/<a href=/g, '<a target="_blank" rel="noopener noreferrer" href=');
+    html = micromark(src, { extensions: [gfm()], htmlExtensions: [gfmHtml()] })
+      .replace(/<a href=/g, '<a target="_blank" rel="noopener noreferrer" href=')
+      .replace(/<br \/>\n/g, "<br />"); // under `.md p` pre-line, this newline would be a second break
     if (MD_CACHE.size > 400) MD_CACHE.delete(MD_CACHE.keys().next().value);
     MD_CACHE.set(src, html);
   }

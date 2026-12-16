@@ -786,6 +786,15 @@ scenes.desk = async () => {
     await assertNoOverflow(page);
     await assertSingleLineChrome(page);
   });
+  await step("a reply's lines stay lines: a soft break is one line break, and so is a hard break", async () => {
+    ORCH_ROWS.t1.push({ id: "lines", k: "assistant", text: "🔹 one\n  • two  \n  • three", ts: 5 });
+    const p = chatPane.locator('[data-row="assistant"] p').filter({ hasText: "🔹 one" });
+    await p.waitFor();
+    const text = await p.innerText();
+    ORCH_ROWS.t1.pop();
+    await p.waitFor({ state: "detached" });
+    if (text !== "🔹 one\n• two\n• three") throw new Error("the reply reads " + JSON.stringify(text));
+  });
   await step("the feed is polled every 2s with an ETag: steady polls come back 304", async () => {
     const from = feedStatus.length;
     await page.waitForTimeout(4600);
