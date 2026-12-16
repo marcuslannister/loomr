@@ -71,8 +71,6 @@
 @layer components {
   .md { @apply min-w-0 max-w-full; font-size: 14px; line-height: 1.72; overflow-wrap: anywhere; }
   .md > * + * { @apply mt-2; }
-  /* Replies start lines with 🔹 and •, which are not list markers: a soft line break stays a line break. */
-  .md p { white-space: pre-line; }
   .md h1, .md h2, .md h3, .md h4 { @apply font-semibold tracking-tight mt-3.5 first:mt-0; }
   .md h1 { @apply text-[15.5px]; } .md h2 { @apply text-[15px]; } .md h3, .md h4 { @apply text-[14px]; }
   .md ul { @apply list-disc pl-4.5 space-y-1; } .md ol { @apply list-decimal pl-4.5 space-y-1; }

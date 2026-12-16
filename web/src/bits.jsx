@@ -1,5 +1,5 @@
 import { For, Show, createRenderEffect, createSignal, omit, untrack } from "solid-js";
-import { micromark } from "micromark";
+import { compile, parse, postprocess, preprocess } from "micromark";
 import { gfm, gfmHtml } from "micromark-extension-gfm";
 import { ChevronDown, ChevronUp, CornerDownLeft, SquareTerminal } from "./icons.jsx";
 import { cn } from "./ui.jsx";
@@ -12,13 +12,35 @@ const displayLen = (s) => [...String(s ?? "")].reduce((n, ch) => n + (ch.charCod
 // Markdown → HTML with micromark + GFM: safe by default (raw HTML is escaped, javascript:/data: links are dropped),
 // every link opens in a new tab. Cached per text, so a re-poll that keeps a message never re-parses it.
 const MD_CACHE = new Map();
+// As in the TUI, every newline of a reply is a line break: a soft line ending in text is retyped and compiled to <br>.
+// A "•" line also keeps its indent, which micromark drops, so 4+ spaces before one must not start a code block.
+const toHtml = (src) => {
+  const options = {
+    extensions: [gfm(), /^(?: {4}|\t)[ \t]*•/m.test(src) ? { disable: { null: ["codeIndented"] } } : {}],
+    htmlExtensions: [gfmHtml(), { exit: {
+      softBreak() { this.tag("<br />"); this.raw("\n"); },
+      data(token) {
+        const at = token.start.offset, before = src.slice(src.lastIndexOf("\n", at - 1) + 1, at);
+        const indent = src[at] === "•" && /^[ \t>]*$/.test(before) ? before.replace(/^.*> ?/, "").replace(/\t/g, "    ").length : 0;
+        this.raw("\u2002".repeat(indent) + this.encode(this.sliceSerialize(token)));
+      },
+    } }],
+  };
+  const events = postprocess(parse(options).document().write(preprocess()(src, undefined, true)));
+  let text = 0, code = 0;
+  events.forEach(([kind, token], i) => {
+    const step = kind === "enter" ? 1 : -1;
+    if (token.type === "paragraph" || token.type === "setextHeadingText") text += step;
+    else if (token.type === "codeText") code += step;
+    else if (step > 0 && token.type === "lineEnding" && text && !code && !events[i - 1][1].type.startsWith("hardBreak")) token.type = "softBreak";
+  });
+  return compile(options)(events);
+};
 export const renderMarkdown = (text) => {
   const src = String(text ?? "");
   let html = MD_CACHE.get(src);
   if (html == null) {
-    html = micromark(src, { extensions: [gfm()], htmlExtensions: [gfmHtml()] })
-      .replace(/<a href=/g, '<a target="_blank" rel="noopener noreferrer" href=')
-      .replace(/<br \/>\n/g, "<br />"); // under `.md p` pre-line, this newline would be a second break
+    html = toHtml(src).replace(/<a href=/g, '<a target="_blank" rel="noopener noreferrer" href=');
     if (MD_CACHE.size > 400) MD_CACHE.delete(MD_CACHE.keys().next().value);
     MD_CACHE.set(src, html);
   }

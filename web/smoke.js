@@ -786,14 +786,30 @@ scenes.desk = async () => {
     await assertNoOverflow(page);
     await assertSingleLineChrome(page);
   });
-  await step("a reply's lines stay lines: a soft break is one line break, and so is a hard break", async () => {
-    ORCH_ROWS.t1.push({ id: "lines", k: "assistant", text: "🔹 one\n  • two  \n  • three", ts: 5 });
-    const p = chatPane.locator('[data-row="assistant"] p').filter({ hasText: "🔹 one" });
-    await p.waitFor();
-    const text = await p.innerText();
+  await step("a reply's lines stay lines: every newline is one line break, a • line keeps its indent, code is untouched", async () => {
+    const blocks = [
+      "🔹 Top point:\n  • first sub point  \n  • second sub point", // the first sub point ends in a hard break: still one break
+      "😇 how can i resume my last loomr\n👉 How can I resume my last Loomr session? (Missing noun)",
+      "- a list item\n  • under the item\n😇 also under it", // a tight list item has no <p>
+      "🔹 After a blank line:",
+      "    • four spaces, not a code block",
+      "```\n  • code\n  stays\n```",
+    ];
+    ORCH_ROWS.t1.push({ id: "lines", k: "assistant", text: blocks.join("\n\n"), ts: 5 });
+    const md = chatPane.locator('[data-row="assistant"] .md').filter({ hasText: "🔹 Top point:" });
+    await md.waitFor();
+    const got = await md.locator(":scope > *").evaluateAll((els) => els.map((e) => e.innerText.trimEnd()));
     ORCH_ROWS.t1.pop();
-    await p.waitFor({ state: "detached" });
-    if (text !== "🔹 one\n• two\n• three") throw new Error("the reply reads " + JSON.stringify(text));
+    await md.waitFor({ state: "detached" });
+    const sp = (n) => "\u2002".repeat(n), want = [
+      "🔹 Top point:\n" + sp(2) + "• first sub point\n" + sp(2) + "• second sub point",
+      "😇 how can i resume my last loomr\n👉 How can I resume my last Loomr session? (Missing noun)",
+      "a list item\n" + sp(2) + "• under the item\n😇 also under it",
+      "🔹 After a blank line:",
+      sp(4) + "• four spaces, not a code block",
+      "  • code\n  stays",
+    ];
+    if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error("the reply reads " + JSON.stringify(got));
   });
   await step("the feed is polled every 2s with an ETag: steady polls come back 304", async () => {
     const from = feedStatus.length;
