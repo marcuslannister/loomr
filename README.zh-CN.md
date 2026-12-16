@@ -258,6 +258,7 @@ loomr verify --repo your-repo --head <sha> --cmd "bun test" --exit 0 --retire
 
 - **[Herdr](https://herdr.dev) 与 [`herdr-core`（`hc`）](https://github.com/herdrdev/herdr-core)**：持久终端运行时和桌面宿主，Loomr 的实时 agent 会话和原生 `loomr` mod 都跑在上面。
 - **[Flockbook](https://github.com/minchenlee/flockbook)**，作者 Minchen Lee（MIT，见 [`mods/loomr/LICENSE`](mods/loomr/LICENSE)）：Loomr 原生 Herdr mod（`mods/loomr`）fork 自这个上游项目。Chat 还通过 Flockbook 的 `flockbook-modfeed` 辅助程序读取 agent 会话；缺少时由 `install.sh` 从 Flockbook 的 release 下载。
+- **[Kubai Icons](https://github.com/kubai087/kubai-icons)**，作者 Kubai087：Loomr 的 Web 工作台和原生 Herdr mod 统一使用的线性 UI 图标系统。
 - **Loomr** 在此之上提供：只追加的线程账本（`feed-v2.jsonl`）、Lead/Worker 编排协议与 CLI、单 Lead 守卫、手机与 Web 工作台，以及 `scripts/harness.sh` 的 Golden Path 契约。
 
 ---
