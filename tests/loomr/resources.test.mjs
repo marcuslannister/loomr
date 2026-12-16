@@ -489,9 +489,9 @@ test("row actions use icons that say what they do", () => {
   assert.deepEqual(["res-jump-a", "res-copy-a", "res-remove-a"].map((id) => byId(el, id)._a.tooltip), ["Show in chat", "Copy", "Remove from list"]);
   for (const name of ["message", "copy", "eye-off"]) {
     const s = readFileSync(new URL(`../../mods/loomr/icons/${name}.svg`, import.meta.url), "utf8");
-    assert.match(s, /Lucide.*ISC/, `${name}: says where it is from`);
+    assert.match(s, /Kubai Icons.*MIT/, `${name}: says where it is from`);
     assert.match(s, /viewBox="0 0 24 24"/);
-    assert.match(s, /stroke-width="2\.2"/, `${name}: as thin as the other icons (1.5 of 16)`);
+    assert.match(s, /stroke-width="2"/, `${name}: the regular Kubai line stroke, as on every other icon`);
   }
 });
 

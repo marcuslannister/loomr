@@ -7,8 +7,8 @@ import {
   snoozeFile, parseSnooze, pruneSnooze, setSnoozeEntry, nextSnoozeExpiry, quoteTextFor, sliceGroup, firstLine,
   taskStatus, eventBodyText, evidenceUrl, historySlice, HISTORY_PAGE, HISTORY_STEP,
   plain, calmText, summaryOf, SUMMARY_CHARS, foldHint, ROLE_NAME, ACTION, postByline, evidenceLine, deliverReply, focusCommand, statusLed,
-  blockedTag, age, clip, inScope, offScopeBlocked, choicesOf, defaultScope, scopeChips, receiptOf, liveReceipt, okrTab, okrSummary,
-  looseLine, okrState, okrEmpty, openTarget, pinText, cardStatus, isCompactGroup, compactRow, rowTerminal, pastWorker,
+  blockedTag, age, clip, inScope, offScopeBlocked, choicesOf, defaultScope, scopeChips, receiptOf, liveReceipt,
+  openTarget, cardStatus, isCompactGroup, compactRow, rowTerminal, pastWorker, freshCount,
 } from "./panel.js";
 
 const TICK_MS = 1000, REFRESH_MS = 5000, ROW_CHARS = 280, GROUP_STEP = 25;
@@ -46,7 +46,7 @@ export default class Spec01Panel extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
-        if (cmd === "pending" || cmd === "stream" || cmd === "okr") { this.tab = cmd; cx.notify(); }
+        if (cmd === "pending" || cmd === "stream") { this.tab = cmd; cx.notify(); }
         else if (cmd === "deliverables") { this.tab = "stream"; cx.notify(); }
       }
     });
@@ -184,7 +184,7 @@ export default class Spec01Panel extends View {
     if (!this.events.has(threadId) && !this.loadingThreads.has(threadId)) this.loadThread(threadId, cx);
     cx.notify();
   }
-  // A compact row (any Threads group but Active) opens into its full card in place; a second click, or its ▴, folds it back.
+  // A compact row (any Threads group but Live) opens into its full card in place; a second click, or its ▴, folds it back.
   toggleUnfold(threadId, cx) {
     if (this.unfolded.has(threadId)) { this.unfolded.delete(threadId); this.expanded.delete(threadId); this.historyLimits.delete(threadId); }
     else this.unfolded.add(threadId);
@@ -227,7 +227,6 @@ export default class Spec01Panel extends View {
     this.receipt = target ? receiptOf(true, "Opened → " + target) : receiptOf(false, "Can't open · " + url); cx.notify();
     if (target) cx.spawn(async (cx) => { if ((await exec("open", [target]))?.code) { this.receipt = receiptOf(false, "Open failed · " + target); cx.notify(); } });
   }
-  copyArtifact(url, cx) { cx?.write_to_clipboard?.(url); this.receipt = receiptOf(true, "Copied → " + clip(url, 48)); cx.notify(); }
   focus(terminal, cx) { run(...focusCommand(terminal, { agents: agents(), panes: panes() })); this.receipt = receiptOf(true, "Focused → " + terminal); cx.notify(); }
   meta(text, color = INK.dim) { return div().flex_none().text_size(10).font_family(MONO).text_color(color).child(text); }
 
@@ -376,18 +375,18 @@ export default class Spec01Panel extends View {
   }
 
   statusBadge(t, custom = null) {
-    const { label, tone, terminal } = custom ?? taskStatus(t.status, t.terminal_status), fill = softFill();
+    const { label, tone, terminal } = custom ?? taskStatus(t), fill = softFill();
     if (terminal) {
       const tip = "Terminal blocked: @" + (t.terminal ?? "?") + " waits on a prompt";
       if (!INK.clean) return div().id("tb-" + t.thread).flex_none().h(16).px(5).flex().items_center().rounded(3).bg(TERM_ALERT).text_color("#ffffff").text_size(10.5).font_bold().font_family(MONO).tooltip(tip).child(label);
       return h_flex().id("tb-" + t.thread).flex_none().h(20).px(7).gap(5).rounded(10).items_center().bg(alpha(TERM_ALERT, "24")).border(1).border_color(alpha(TERM_ALERT, "66")).tooltip(tip)
         .child(div().size(6).flex_none().rounded_full().bg(TERM_ALERT)).child(div().text_size(11).font_semibold().text_color(TERM_ALERT).child(label));
     }
-    if (!INK.clean) return this.meta(label, tone === "blocked" ? INK.blocked : tone === "working" ? INK.working : INK.dim);
-    if (tone === "working") {
-      const green = liveGreen();
-      return h_flex().flex_none().h(20).px(7).gap(5).rounded(10).items_center().bg(alpha(green, "16"))
-        .child(div().size(6).flex_none().rounded_full().bg(green)).child(div().text_size(11).font_medium().text_color(green).child(label));
+    if (!INK.clean) return this.meta(label, tone === "blocked" ? INK.blocked : tone === "working" ? INK.working : tone === "unverified" ? INK.unverified : INK.dim);
+    if (tone === "working" || tone === "unverified") {
+      const hue = tone === "working" ? liveGreen() : INK.unverified;
+      return h_flex().flex_none().h(20).px(7).gap(5).rounded(10).items_center().bg(alpha(hue, "16"))
+        .child(div().size(6).flex_none().rounded_full().bg(hue)).child(div().text_size(11).font_medium().text_color(hue).child(label));
     }
     const blocked = tone === "blocked";
     const bg = blocked ? (tinted() ? alpha(INK.blocked, "18") : INK.well) : fill;
@@ -427,7 +426,7 @@ export default class Spec01Panel extends View {
       .hover((s) => s.bg(INK.hover).text_color(INK.foreground)).tooltip("Collapse").on_click(stop((cx) => this.toggleUnfold(t.thread, cx))).child("▴");
   }
 
-  // One collapsed line for a non-Active Threads card: truncated title, a status dot (its label as tooltip) and a time; click opens the card.
+  // One collapsed line for a non-Live Threads card: truncated title, a status dot (its label as tooltip) and a time; click opens the card.
   foldedRow(c, now, first = false, group = null) {
     const t = c.thread, r = compactRow(c, group, now), click = (_e, cx) => this.toggleUnfold(t.thread, cx);
     if (!INK.clean) return h_flex().id("row-" + t.thread).w_full().h(30).px(14).gap(8).items_center().border_b(1).border_color(INK.hair).cursor_pointer().hover((s) => s.bg(INK.hover)).on_click(click)
@@ -436,7 +435,7 @@ export default class Spec01Panel extends View {
       .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(INK.foreground).child(r.title))
       .child(h_flex().flex_none().items_center().gap(6)
         .child(r.mark
-          ? div().id("rowmark-" + t.thread).flex_none().text_size(11.5).text_color(tinted() ? INK.working : INK.dim).tooltip(r.label).child(r.mark)
+          ? div().id("rowmark-" + t.thread).flex_none().text_size(11.5).text_color(INK.dim).tooltip(r.label).child(r.mark)
           : div().id("rowdot-" + t.thread).size(6).flex_none().rounded_full().bg(r.tone === "idle" ? INK.dim : INK[r.tone] ?? INK.dim).tooltip(r.label))
         .child(txt(r.time, 11.5, INK.dim)));
   }
@@ -446,14 +445,11 @@ export default class Spec01Panel extends View {
     const grp = group ?? c.group ?? null, compact = isCompactGroup(grp);
     if (compact && !this.unfolded.has(t.thread)) return this.foldedRow(c, now, first, grp);
     const open = this.expanded.has(t.thread), terminal = rowTerminal(t, e), past = terminal ? null : pastWorker(t, e, events);
-    const isStalled = grp === "stalled" && !c.matched;
-    const isSnoozed = grp === "snoozed" && Boolean(c.snoozedUntil);
+    const isSnoozed = grp === "snoozed" && Boolean(c.snoozedUntil), withdrawable = grp === "unverified";
     const badgeOverride = cardStatus(c, grp, now);
     const prefix = e ? [postByline(e), ACTION[e.kind] ?? e.kind].filter(Boolean).join(" · ") : "";
     const rawBody = e ? eventBodyText(e) : (t.blocked_reason ? plain(t.blocked_reason) : "");
-    const line = isStalled
-      ? [`Goal: ${c.goalText || t.title || t.thread}`, c.progressText ? `Last: ${c.progressText}` : null].filter(Boolean).join(" · ")
-      : (prefix ? (rawBody ? `${prefix} · ${rawBody}` : prefix) : rawBody);
+    const line = prefix ? (rawBody ? `${prefix} · ${rawBody}` : prefix) : rawBody;
     const bodyKey = e ? `s:${t.thread}:${e.id}` : `s:${t.thread}`;
     const bodyEl = line ? this.cleanBodyText("more-task-" + t.thread, bodyKey, line, INK.muted, 12.5) : null;
     const fold = e && this.fullBodies.has(bodyKey) ? foldHint(e) : null;
@@ -461,8 +457,8 @@ export default class Spec01Panel extends View {
     const extraLinks = this.artifactLinks(c.artifacts, "art-" + t.thread, evUrl);
     const confirming = this.confirmWithdraw === t.thread, busyWithdraw = this.withdrawing.has(t.thread);
     const rightActions = h_flex().flex_none().items_center().gap(2).mr(-7)
-      .child(this.action("cite-" + t.thread, "Quote", (cx) => this.citeThread(t, cx), grp === "stalled" ? INK.foreground : INK.dim, true))
-      .when(grp === "stalled", (el) => el
+      .child(this.action("cite-" + t.thread, "Quote", (cx) => this.citeThread(t, cx), INK.dim, true))
+      .when(withdrawable, (el) => el
         .when(confirming, (x) => x
           .child(this.action("wd-ok-" + t.thread, "Confirm withdraw", (cx) => this.withdrawThread(t, cx), tinted() ? INK.blocked : INK.foreground, true))
           .child(this.action("wd-no-" + t.thread, "Cancel", (cx) => this.cancelWithdraw(cx), INK.dim, true)))
@@ -494,16 +490,16 @@ export default class Spec01Panel extends View {
     const grp = group ?? c.group ?? null, compact = isCompactGroup(grp);
     if (compact && !this.unfolded.has(t.thread)) return this.foldedRow(c, now, first, grp);
     const open = this.expanded.has(t.thread), terminal = rowTerminal(t, e), past = terminal ? null : pastWorker(t, e, events);
-    const isStalled = grp === "stalled" && !c.matched, isSnoozed = grp === "snoozed" && Boolean(c.snoozedUntil);
+    const isSnoozed = grp === "snoozed" && Boolean(c.snoozedUntil), withdrawable = grp === "unverified";
     const badgeOverride = cardStatus(c, grp, now);
     const prefix = e ? [matchedHistory ? "Match " + age(e.ts, now) : null, postByline(e), ACTION[e.kind] ?? e.kind].filter(Boolean).join(" · ") : "";
     const rawBody = e ? eventBodyText(e) : (t.blocked_reason ? plain(t.blocked_reason) : "");
-    const line = clip(isStalled ? [`Goal: ${c.goalText || t.title || t.thread}`, c.progressText ? `Last: ${c.progressText}` : null].filter(Boolean).join(" · ") : (prefix ? (rawBody ? `${prefix} · ${rawBody}` : prefix) : rawBody), ROW_CHARS);
+    const line = clip(prefix ? (rawBody ? `${prefix} · ${rawBody}` : prefix) : rawBody, ROW_CHARS);
     const evUrl = e?.evidence ? evidenceUrl(e.evidence) : null;
     const extraLinks = this.artifactLinks(c.artifacts, "art-" + t.thread, evUrl);
     const confirming = this.confirmWithdraw === t.thread;
     return v_flex().id("task-" + t.thread).gap(6).w_full().px(14).pt(12).pb(10).border_b(1).border_color(INK.hair).cursor_pointer().hover((s) => s.bg(INK.hover)).on_click((_e, cx) => (compact ? this.toggleUnfold(t.thread, cx) : this.toggleExpand(t.thread, cx)))
-      .child(h_flex().items_center().gap(8).w_full().child(hwLed(badgeOverride.terminal ? TERM_ALERT : statusLed(t.status))).child(div().flex_1().min_w(0).truncate().text_size(13).font_semibold().child(t.title ?? t.thread)).child(this.statusBadge(t, badgeOverride)).child(this.meta(age(t.updated, now))).when(compact, (el) => el.child(this.collapseKey(t))))
+      .child(h_flex().items_center().gap(8).w_full().child(hwLed(badgeOverride.terminal ? TERM_ALERT : statusLed(t))).child(div().flex_1().min_w(0).truncate().text_size(13).font_semibold().child(t.title ?? t.thread)).child(this.statusBadge(t, badgeOverride)).child(this.meta(age(t.updated, now))).when(compact, (el) => el.child(this.collapseKey(t))))
       .when(Boolean(line), (el) => el.child(div().w_full().whitespace_normal().text_size(12.5).line_height("19px").text_color(INK.muted).child(line)))
       .when(Boolean(e?.evidence), (el) => el.child(this.evidenceBar(e.evidence, "task-" + t.thread)))
       .when(Boolean(extraLinks), (el) => el.child(extraLinks))
@@ -513,8 +509,8 @@ export default class Spec01Panel extends View {
         .when(count > 0, (el) => el.child(this.action("th-" + t.thread, open ? `Hide · ${count} events` : `${count} events`, (cx) => this.toggleExpand(t.thread, cx), open ? INK.foreground : INK.dim)))
         .when(this.repo === null, (el) => el.child(this.meta("#" + t.repo)))
         .child(div().flex_1())
-        .child(this.action("cite-" + t.thread, "Quote", (cx) => this.citeThread(t, cx), grp === "stalled" ? INK.foreground : INK.dim))
-        .when(grp === "stalled", (el) => el.child(this.action("wd-" + t.thread, confirming ? "Confirm withdraw" : "Withdraw", (cx) => this.withdrawThread(t, cx), confirming ? INK.blocked : INK.dim)))
+        .child(this.action("cite-" + t.thread, "Quote", (cx) => this.citeThread(t, cx)))
+        .when(withdrawable, (el) => el.child(this.action("wd-" + t.thread, confirming ? "Confirm withdraw" : "Withdraw", (cx) => this.withdrawThread(t, cx), confirming ? INK.blocked : INK.dim)))
         .when(isSnoozed, (el) => el.child(this.action("unsnz-" + t.thread, "Unsnooze", (cx) => this.unsnoozeThread(t, cx), INK.foreground))))
       .when(open, (el) => el.child(this.timeline(t, events, now)));
   }
@@ -549,43 +545,8 @@ export default class Spec01Panel extends View {
       }));
   }
 
-  okrCard(o, now, first = false) {
-    const clean = INK.clean, state = okrState(o), stateLabel = o.stalled ? state + " " + age(o.last, now) : state, fill = softFill();
-    const krRow = (c) => h_flex().id(`okr-row-${o.thread}-${c.thread}`).items_center().gap(clean ? 8 : 6).w_full()
-      .when(clean, (el) => el.min_h(28).pr(8).py(2).pl(8 + (c.depth - 1) * 12).rounded(7).hover((s) => s.bg(INK.hover)))
-      .when(!clean, (el) => el.h(22).pl(c.depth * 12 - 12))
-      .child(div().flex_none().w(12).text_size(11).font_family(MONO).text_color(c.mark === "⟂" ? INK.blocked : c.mark === "●" ? (clean && !tinted() ? INK.foreground : INK.working) : INK.dim).child(c.mark))
-      .child(div().flex_1().min_w(0).truncate().text_size(clean ? 12.5 : 12).text_color(c.mark === "✓" ? (clean ? INK.dim : INK.muted) : INK.foreground).child(c.title ?? c.thread))
-      .when(Boolean(c.terminal), (el) => el.child(this.badge(`okr-at-${o.thread}-${c.thread}`, c.terminal)));
-    const okrDot = (t, c) => h_flex().flex_none().gap(4).items_center().child(div().size(6).flex_none().rounded_full().bg(c)).child(this.meta(t, c));
-    return v_flex().id("okr-" + o.thread).gap(clean ? 10 : 6).w_full()
-      .when(clean, (el) => el.px(18).pt(first ? 8 : 18).pb(18)).when(!clean, (el) => el.px(14).py(12).border_b(1).border_color(INK.hair))
-      .child(clean
-        ? v_flex().gap(4).w_full()
-          .child(h_flex().items_start().gap(10).w_full().child(div().flex_1().min_w(0).whitespace_normal().text_size(14).line_height("21px").font_semibold().text_color(o.stalled ? INK.muted : INK.foreground).child(o.title ?? o.thread)).child(div().flex_none().h(22).px(8).rounded(11).flex().items_center().bg(fill).text_size(11.5).font_family(MONO).font_medium().text_color(o.done ? (tinted() ? INK.working : INK.foreground) : INK.muted).child(`${o.verified}/${o.total}`)))
-          .child(h_flex().items_center().gap(6).w_full().child(txt(stateLabel, 11.5, o.stalled && tinted() ? INK.blocked : INK.dim)).when(o.live > 0, (el) => el.child(txt(`· Live ${o.live}`, 11.5, tinted() ? INK.working : INK.muted))).when(o.blocked > 0, (el) => el.child(txt(`· Blocked ${o.blocked}`, 11.5, tinted() ? INK.blocked : INK.foreground).font_medium())))
-        : v_flex().gap(6).w_full()
-          .child(h_flex().items_center().gap(8).w_full().child(txt("◎", 12, o.stalled ? INK.dim : INK.accent)).child(div().flex_1().min_w(0).truncate().text_size(13).font_semibold().text_color(o.stalled ? INK.muted : INK.foreground).child(o.title ?? o.thread)).child(this.meta(`${o.verified}/${o.total} KR✓`, o.done ? INK.working : INK.muted)))
-          .child(h_flex().items_center().gap(10).w_full().child(this.meta(o.thread)).when(o.live > 0, (el) => el.child(okrDot("Live " + o.live, INK.working))).when(o.blocked > 0, (el) => el.child(okrDot("Blocked " + o.blocked, INK.blocked))).child(div().flex_1()).child(this.meta(stateLabel, o.stalled ? INK.blocked : INK.dim))))
-      .children(o.artifacts.map((a, i) => clean
-        ? h_flex().id(`okr-pin-${o.thread}-${i}`).items_center().gap(8).w_full().min_h(34).pl(12).pr(6).py(5).rounded(10).bg(fill)
-          .child(h_flex().id(`okr-open-${o.thread}-${i}`).flex_1().min_w(0).items_center().gap(6).cursor_pointer().text_color(tinted() ? INK.accent : INK.foreground).hover((s) => s.opacity(0.75)).on_click(stop((cx) => this.openArtifact(a.url, cx))).child(txt("↗", 11)).child(div().flex_1().min_w(0).truncate().text_size(12).child(pinText(a))))
-          .child(div().id(`okr-copy-${o.thread}-${i}`).flex_none().px(8).py(3).rounded(7).cursor_pointer().text_size(11).text_color(INK.dim).hover((s) => s.bg(INK.hover).text_color(INK.foreground)).on_click(stop((cx) => this.copyArtifact(a.url, cx))).child("Copy"))
-        : h_flex().id(`okr-pin-${o.thread}-${i}`).items_center().gap(6).w_full().h(22).px(4).rounded(4).cursor_pointer().hover((s) => s.bg(INK.hover)).on_click(stop((cx) => this.openArtifact(a.url, cx))).child(div().flex_none().text_size(11).child("🔗")).child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(INK.accent).child(pinText(a)))))
-      .when(o.children.length === 0, (el) => el.child(clean ? txt("No KRs yet · loomr post --parent " + o.thread) : this.meta("No KRs yet · loomr post --parent " + o.thread)))
-      .when(o.children.length > 0, (el) => clean ? el.child(v_flex().gap(2).w_full().pt(2).children(o.children.map(krRow))) : el.children(o.children.map(krRow)));
-  }
-
-  okrBody(view, now) {
-    const clean = INK.clean, strip = (id, t) => h_flex().id(id).flex_none().w_full().px(14).py(7).items_center().bg(INK.well).border_color(INK.hair).child(this.meta(t, INK.muted));
-    return v_flex().id("okr-list").flex_1().min_h(0).overflow_y_scrollbar().pb(clean ? 20 : 12).when(clean, (el) => el.bg(INK.chrome))
-      .child(clean ? div().id("okr-summary").flex_none().w_full().px(18).pt(4).pb(12).text_size(11.5).text_color(INK.dim).child(okrSummary(view)) : strip("okr-summary", okrSummary(view)).border_b(1))
-      .when(view.okrs.length === 0, (el) => el.child(div().px(clean ? 18 : 14).whitespace_normal().child(this.empty(okrEmpty(this.repo ? "project" : "all")))))
-      .children(clean ? divided(view.okrs, (o, f) => this.okrCard(o, now, f)) : view.okrs.map((o) => this.okrCard(o, now)))
-      .child(clean ? div().id("okr-loose").flex_none().w_full().px(18).pt(16).pb(6).text_size(11.5).text_color(INK.dim).child(looseLine(view)) : strip("okr-loose", looseLine(view)).mt(view.okrs.length ? 0 : 16).border_t(1).border_b(1));
-  }
-
-  deliverableSection(key, title, items, now, { folded = false, searching = false, first = false } = {}) {
+  // fresh: an open group shows that many rows, then one "+N older" row that opens the rest (Unverified).
+  deliverableSection(key, title, items, now, { folded = false, searching = false, first = false, fresh = null } = {}) {
     if (!items.length) return null;
     const clean = INK.clean, limKey = (searching ? "q:" : "") + key;
     if (folded && !searching) {
@@ -602,14 +563,16 @@ export default class Spec01Panel extends View {
         .children(clean ? divided(shown, (c, f) => this.taskCard(c, now, f, key)) : shown.map((c) => this.taskCard(c, now, false, key)))
         .when(rest > 0, (el) => el.child(flexCenter().id("more-" + key).mx(18).mt(6).mb(4).h(28).rounded(10).cursor_pointer().text_size(11.5).text_color(INK.dim).bg(clean ? softFill() : INK.well).hover((s) => s.bg(INK.hover).text_color(INK.foreground)).on_click((_e, cx) => this.moreGroup(limKey, cx)).child("Show more")));
     }
-    const { shown, rest } = sliceGroup(items, this.groupLimitOf(limKey));
-    const expandedMore = this.groupLimitOf(limKey) > GROUP_ROWS && items.length > GROUP_ROWS;
+    const aged = fresh != null && !searching, all = this.groupLimits.get(limKey) === true;
+    const { shown, rest } = sliceGroup(items, aged ? (all || fresh) : this.groupLimitOf(limKey));
+    const expandedMore = aged ? all && items.length > fresh : this.groupLimitOf(limKey) > GROUP_ROWS && items.length > GROUP_ROWS;
+    const more = aged ? (cx) => { this.groupLimits.set(limKey, true); cx.notify(); } : (cx) => this.moreGroup(limKey, cx);
     return v_flex().id("grp-" + key).w_full()
       .child(h_flex().id("hdr-" + key).px(clean ? 18 : 14).pt(first ? 4 : 14).pb(4).items_center().gap(6)
         .child(txt(title, 11.5, INK.dim).font_medium())
         .child(txt(String(items.length), 11, INK.dim)))
       .children(clean ? divided(shown, (c, f) => this.taskCard(c, now, f, key)) : shown.map((c) => this.taskCard(c, now, false, key)))
-      .when(rest > 0, (el) => el.child(flexCenter().id("more-" + key).mx(18).mt(6).mb(4).h(28).rounded(10).cursor_pointer().text_size(11.5).text_color(INK.dim).bg(clean ? softFill() : INK.well).hover((s) => s.bg(INK.hover).text_color(INK.foreground)).on_click((_e, cx) => this.moreGroup(limKey, cx)).child("Show more")))
+      .when(rest > 0, (el) => el.child(flexCenter().id("more-" + key).mx(18).mt(6).mb(4).h(28).rounded(10).cursor_pointer().text_size(11.5).text_color(INK.dim).bg(clean ? softFill() : INK.well).hover((s) => s.bg(INK.hover).text_color(INK.foreground)).on_click((_e, cx) => more(cx)).child(aged ? `+${rest} older` : "Show more")))
       .when(rest === 0 && expandedMore, (el) => el.child(flexCenter().id("less-" + key).mx(18).mt(4).mb(4).h(26).rounded(10).cursor_pointer().text_size(11).text_color(INK.dim).hover((s) => s.bg(INK.hover).text_color(INK.foreground)).on_click((_e, cx) => this.resetGroup(limKey, cx)).child("Show less")));
   }
 
@@ -619,9 +582,8 @@ export default class Spec01Panel extends View {
     return this.streamCache.groups;
   }
 
-  body(now, threads, view) {
+  body(now, threads) {
     const clean = INK.clean;
-    if (this.tab === "okr") return this.okrBody(view, now);
     if (this.tab === "pending") {
       const groups = this.groupsFor(threads, now, "");
       const pending = groups.needsYou.map((c) => c.thread);
@@ -636,30 +598,19 @@ export default class Spec01Panel extends View {
     const groups = this.groupsFor(threads, now, query), searching = Boolean(query.trim());
     const sections = [];
     if (searching) {
-      const order = [
-        ["needsYou", "Inbox"],
-        ["inProgress", "Active"],
-        ["recent", "Recent"],
-        ["stalled", "Stalled"],
-        ["snoozed", "Snoozed"],
-        ["archived", "Older"],
-        ["queued", "Queued"],
-      ];
-      for (const [k, label] of order) {
+      for (const [k, label] of [["needsYou", "Inbox"], ["live", "Live"], ["unverified", "Unverified"], ["verified", "Verified"], ["snoozed", "Snoozed"]]) {
         const el = this.deliverableSection(k, label, groups[k], now, { folded: false, searching: true, first: sections.length === 0 });
         if (el) sections.push(el);
       }
     } else {
-      // Only Active opens by default; Recent (finished work) folds to one header row like the archive groups.
-      const active = this.deliverableSection("inProgress", "Active", groups.inProgress, now, { folded: false, searching: false, first: true });
-      if (active) sections.push(active);
-      const foldedOrder = [["recent", "Recent"], ["stalled", "Stalled"], ["snoozed", "Snoozed"], ["archived", "Older"], ["queued", "Queued"]];
-      const foldedEls = [];
-      for (const [k, label] of foldedOrder) {
-        const el = this.deliverableSection(k, label, groups[k], now, { folded: true, searching: false });
-        if (el) foldedEls.push(el);
-      }
-      if (!sections.length && foldedEls.length) sections.push(div().px(18).pt(14).pb(6).text_size(11.5).text_color(INK.dim).child(groups.recent.length ? "Nothing active" : "Nothing active or done in the last 48h"));
+      // One group per state. Live and Unverified stay open, Unverified up to its fresh rows; Verified and Snoozed fold to a header row.
+      const live = this.deliverableSection("live", "Live", groups.live, now, { first: true });
+      const unverified = this.deliverableSection("unverified", "Unverified", groups.unverified, now, { first: !live, fresh: freshCount(groups.unverified, now) });
+      const foldedOrder = [["verified", "Verified"], ["snoozed", "Snoozed"]];
+      const foldedEls = foldedOrder.map(([k, label]) => this.deliverableSection(k, label, groups[k], now, { folded: true })).filter(Boolean);
+      if (live) sections.push(live);
+      else if (unverified || foldedEls.length) sections.push(div().px(18).pt(14).pb(6).text_size(11.5).text_color(INK.dim).child("Nothing live"));
+      if (unverified) sections.push(unverified);
       if (foldedEls.length) sections.push(v_flex().w_full().pt(sections.length ? 8 : 0).children(foldedEls));
     }
     return v_flex().flex_1().min_h(0).gap(clean ? 0 : 8).when(clean, (el) => el.bg(INK.chrome))
@@ -681,16 +632,16 @@ export default class Spec01Panel extends View {
     if (this.tab !== "stream") { this.streamLimit = 25; this.showDormant = false; this.confirmWithdraw = null; }
     const vkey = `${this.dataRev}|${this.snoozeRev}|${this.repo}|${key}`;
     if (this.viewCache?.key !== vkey) {
-      const threads = inScope(this.threads, this.repo), view = okrTab(threads);
+      const threads = inScope(this.threads, this.repo);
       const chips = scopeChips(this.threads, this.repo).map((c) => {
         if (!c.blocked) return c;
         const snz = this.threads.filter((t) => (!c.repo || t.repo === c.repo) && t.status.startsWith("BLOCKED") && this.snoozed[t.thread] > now).length;
         return snz ? { ...c, blocked: Math.max(0, c.blocked - snz) } : c;
       });
       const pending = pendingOf(threads).filter((t) => !(this.snoozed[t.thread] > now)).length;
-      this.viewCache = { key: vkey, chips, threads, view, pending };
+      this.viewCache = { key: vkey, chips, threads, pending };
     }
-    const { chips, threads, view, pending } = this.viewCache, notice = this.error ? { ok: false, text: "Feed read failed · " + this.error } : liveReceipt(this.receipt, now);
+    const { chips, threads, pending } = this.viewCache, notice = this.error ? { ok: false, text: "Feed read failed · " + this.error } : liveReceipt(this.receipt, now);
     const head = clean
       ? h_flex().flex_none().h(BAR_H).px(14).gap(4).items_center().bg(INK.chrome).child(this.cleanTab("pending", "Inbox", pending, pending > 0)).child(this.cleanTab("stream", "Threads")).child(div().flex_1()).child(this.scopeControl())
       : h_flex().flex_none().h(44).px(14).gap(6).items_center().bg(INK.chrome).border_b(1).border_color(INK.hair).child(hwSegments().child(this.tabKey("pending", `Inbox (${pending})`, INK.blocked)).child(this.tabKey("stream", "Threads", INK.working))).child(div().flex_1()).child(hwReadout(`${threads.length} threads${this.error ? " · read failed" : ""}`));
@@ -699,6 +650,6 @@ export default class Spec01Panel extends View {
       .when(clean && this.scopeOpen, (el) => el.child(this.scopeDrawer(chips)))
       .when(Boolean(notice), (el) => el.child(h_flex().id("notice").flex_none().mx(clean ? 18 : 14).mb(clean ? 8 : 0).items_center().gap(7).px(clean ? 12 : 10).h(clean ? 30 : 26).rounded(clean ? 10 : 4).bg(clean ? softFill() : INK.well).child(div().size(5).flex_none().rounded_full().bg(notice.ok ? (clean && !tinted() ? INK.muted : INK.working) : INK.blocked)).child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(notice.ok ? INK.muted : INK.blocked).child(notice.text))))
       .when(!clean, (el) => el.child(this.scopeDrawer(chips)))
-      .child(this.body(now, threads, view));
+      .child(this.body(now, threads));
   }
 }

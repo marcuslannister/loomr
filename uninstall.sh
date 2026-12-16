@@ -1,7 +1,7 @@
 #!/bin/sh
 # Undoes install.sh, item by item, and nothing else: only symlinks that point into a loomr checkout (or the loomr mod
-# install.sh linked), the loomr-flockbook copy patch.js marked as its own, the flockbook-modfeed helper install.sh marked
-# as its own, the loomr guard hooks (Claude Code, AGY, Codex) and the two keys.json entries install.sh added. Flockbook's own mods/flockbook,
+# install.sh linked), the loomr-flockbook copy an older install marked as its own, the flockbook-modfeed helper install.sh marked
+# as its own, the loomr guard hooks (Claude Code, AGY, Codex) and the keys.json entries install.sh added. Flockbook's own mods/flockbook,
 # its own helper and every other user file are never touched.
 #   --dry-run      print every item it would remove or restore, change nothing
 #   --purge-state  also delete <repo>/.state (threads, history), <repo>/bin and the Herdr data/ + shared.json state of
@@ -76,7 +76,8 @@ for target in "$HOME/.claude/skills" "$HOME/.agents/skills"; do
   done
 done
 
-# c) Herdr: the loomr / spec01 mod links, the marked loomr-flockbook copy, loomr's layouts and themes. Never mods/flockbook.
+# c) Herdr: the loomr / spec01 mod links, the marked loomr-flockbook copy, loomr's layout links (and the theme links of an
+# older install). Never mods/flockbook.
 gone=""
 m="$dst/mods/loomr"
 if [ -L "$m" ] && [ "$(readlink "$m")" = "$loomr_mod" ]; then
@@ -105,15 +106,10 @@ if [ -f "$hb/.loomr-installed" ]; then
   [ "$dry" = 1 ] || rmdir "$hb" "$dst/flockbook" 2>/dev/null || true
 elif [ -e "$helper" ] || [ -L "$helper" ]; then say keep "$helper (no .loomr-installed mark: not installed by loomr)"
 fi
-# The names install.sh links (this checkout's files) plus the ones it has linked over time.
-names() { for f in "$src/$1"/*.json; do [ -f "$f" ] && basename "$f" .json; done; echo "$2" | tr ' ' '\n'; }
-for kind in layouts themes; do
-  [ "$kind" = layouts ] && extra="loomr loomr-flockbook spec01 glass linear-light" || extra="spec01 glass linear-light linear-dark"
-  for name in $(names "$kind" "$extra" | sort -u); do
-    f="$dst/$kind/$name.json"
-    [ -e "$f" ] || [ -L "$f" ] || continue
-    if unlink_ours "$f" && [ "$kind" = layouts ]; then gone="$gone${gone:+,}$name"; fi
-  done
+# Every layout or theme link: one into a loomr checkout goes, a foreign one is kept. The user's own files are not links.
+for f in "$dst"/layouts/*.json "$dst"/themes/*.json; do
+  [ -L "$f" ] || continue
+  if unlink_ours "$f" && [ "$(basename "$(dirname "$f")")" = layouts ]; then name=$(basename "$f" .json); gone="$gone${gone:+,}$name"; fi
 done
 for name in loomr loomr-flockbook; do
   [ -e "$dst/layouts/$name.json" ] || [ -L "$dst/layouts/$name.json" ] || case ",$gone," in *",$name,"*) ;; *) gone="$gone${gone:+,}$name" ;; esac

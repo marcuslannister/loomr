@@ -133,20 +133,22 @@ const withTimeout = (p, ms) => new Promise((res, rej) => {
   p.then((v) => { clearTimeout(t); res(v); }, (e) => { clearTimeout(t); rej(e); });
 });
 
+// An AGY log modfeed did not find is looked up here (agylog.js) and named in a cache of its own, for this one ask: in
+// Herdr's cache.json the helpers Herdr runs write over it. ask(cache) runs only once the log is found; else null.
+async function withAgyCache({ terminal, env, exec }, ask) {
+  const dir = mkdtempSync(join(tmpdir(), "loomr-agylog-")), cache = join(dir, "cache.json");
+  try {
+    return (await recoverAgyLog({ terminal, home: homeOf(env), exec, read: () => null, write: (text) => writeFileSync(cache, text, { mode: 0o600 }) })) ? await ask(cache) : null;
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
 // The lead's structured conversation: modfeed rows, Orch-folded, newest `limit`. Degrades to { ok: false, rows: [] }.
 export async function readOrchFeed({ terminal, limit = FEED_LIMIT, env = process.env, exec = spawnExec, terminals = null, timeoutMs = MODFEED_TIMEOUT_MS, pictures = false } = {}) {
   const id = bare(terminal);
   if (!ORCH_TERMINAL_RE.test(id)) return { ok: false, terminal: id, error: "terminal must match " + ORCH_TERMINAL_RE.source, rows: [] };
   const n = Math.min(FEED_MAX, Math.max(1, Number.parseInt(limit, 10) || FEED_LIMIT));
   const ask = (...more) => exec([modfeedBin(env), "feed", "--terminal", id, ...(pictures ? ["--pictures"] : []), ...more, "--home", herdrHome(env)]);
-  // The log modfeed did not find is looked up here (agylog.js) and named in a cache of its own, for this one ask: in Herdr's
-  // cache.json the helpers Herdr runs write over it.
-  const again = async () => {
-    const dir = mkdtempSync(join(tmpdir(), "loomr-agylog-")), cache = join(dir, "cache.json");
-    try {
-      return (await recoverAgyLog({ terminal: id, home: homeOf(env), exec, read: () => null, write: (text) => writeFileSync(cache, text, { mode: 0o600 }) })) ? await ask("--cache", cache) : null;
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  };
+  const again = () => withAgyCache({ terminal: id, env, exec }, (cache) => ask("--cache", cache));
   try {
     const [first, list] = await Promise.all([
       withTimeout(Promise.resolve().then(() => ask()), timeoutMs),
@@ -165,7 +167,12 @@ export async function readOrchFeed({ terminal, limit = FEED_LIMIT, env = process
   } catch (e) { return { ok: false, terminal: id, error: errOf(e), rows: [] }; }
 }
 
-// hc send to a live lead. code: 400 bad input, 404 not live, 502 hc send failed. `files`: pictures uploaded to the
+// The HTTP status for a send the runtime refused (runtime.js sendOutcome kinds): 409 when the terminal's state stops it (a
+// question or a permission prompt is open, text waits in its box, the text sits unsubmitted), 404 when it is gone, else 502.
+export const sendCode = (kind) => ({ blocked: 409, box_not_empty: 409, not_started: 409, not_found: 404 })[kind] ?? 502;
+
+// hc send to a live lead. code: 400 bad input, 404 not live, sendCode when hc refused it (with its `kind` and a sentence a
+// person can act on, never hc's raw JSON). `files`: pictures uploaded to the
 // paste folder (each must be one of them); the text then names them the way the Herdr composer does (withFiles), so
 // the lead reads the same message whichever side sent it. With files the text may be empty.
 export async function sendToOrch({ terminal, text, files, env = process.env, exec = spawnExec, terminals = null } = {}) {
@@ -186,8 +193,126 @@ export async function sendToOrch({ terminal, text, files, env = process.env, exe
     const list = terminals ?? (await hcTerminals(exec));
     if (!list.some((t) => t?.state === "live" && (bare(t.address) === id || t.name === id))) return { ok: false, code: 404, terminal: id, error: "terminal not live in hc: " + id };
     const r = await makeRuntime("hc", { env, exec }).send(id, body);
-    return r.ok ? { ok: true, terminal: id } : { ok: false, code: 502, terminal: id, error: r.note };
+    return r.ok ? { ok: true, terminal: id } : { ok: false, code: sendCode(r.kind), terminal: id, ...(r.kind ? { kind: r.kind } : {}), error: r.note };
   } catch (e) { return { ok: false, code: 502, terminal: id, error: errOf(e) }; }
+}
+
+// ── Cards ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+// What a lead waits for, an approval ("Do you want to run …?") or a question, read and answered through the same helper
+// commands the Herdr card asks (mods/loomr/cards.js, sidecar.js): `card` (`--all` walks the picker's tabs: keys go out),
+// `answer` and `approve`. Each answers { ok, terminal, … } or { ok: false, code, terminal, error }: 400 bad input, 404 not
+// live, 502 the helper failed. An answer the helper did not send (`changed`, `blocked`, …) is ok with sent: false and its
+// message, never a silent success.
+export const CARD_REQUEST_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
+export const CARD_MAX_QUESTIONS = 16, CARD_MAX_OPTIONS = 100, CARD_OTHER_MAX = 4000, CARD_QUESTION_MAX = 64 * 1024;
+
+// One helper answer, split as sidecar.js parseAnswer does; a run without its header and end is an error.
+export function parseHelper(r) {
+  const out = { header: null, end: null, error: null, lines: [] };
+  for (const raw of String(r?.stdout ?? "").split("\n")) {
+    if (!raw.trim()) continue;
+    let o;
+    try { o = JSON.parse(raw); } catch { continue; }
+    if (o?.type === "header") out.header = o;
+    else if (o?.type === "end") out.end = o;
+    else if (o?.type === "error") out.error = o.message || o.code || "flockbook-modfeed error";
+    else if (o) out.lines.push(o);
+  }
+  if (!out.error && (!out.header || !out.end)) out.error = "flockbook-modfeed did not answer: " + (String(r?.stderr ?? "").trim().split("\n")[0] || "exit " + (r?.code ?? "?"));
+  return out;
+}
+
+// The answers `answer --answers` takes ([{ picks, other? }] per question), checked and normalized; throws why not.
+// `draft`: the answers so far (`card --answers`), where a question may still be empty.
+export function cleanAnswers(v, { draft = false } = {}) {
+  if (!Array.isArray(v) || !v.length || v.length > CARD_MAX_QUESTIONS) throw new Error("answers must be an array of 1-" + CARD_MAX_QUESTIONS + " { picks, other? }");
+  return v.map((a, i) => {
+    if (!a || typeof a !== "object" || Array.isArray(a)) throw new Error("answers[" + i + "] must be { picks, other? }");
+    const picks = a.picks ?? [];
+    if (!Array.isArray(picks) || !picks.every((n) => Number.isInteger(n) && n >= 0 && n < CARD_MAX_OPTIONS)) throw new Error("answers[" + i + "].picks must be option numbers");
+    if (a.other !== undefined && a.other !== null && typeof a.other !== "string") throw new Error("answers[" + i + "].other must be a string");
+    const other = String(a.other ?? "").trim();
+    if (other.length > CARD_OTHER_MAX) throw new Error("answers[" + i + "].other is over " + CARD_OTHER_MAX + " characters");
+    if (!draft && !picks.length && !other) throw new Error("answers[" + i + "] needs a pick or an own answer");
+    const p = [...new Set(picks)].sort((x, y) => x - y);
+    return other ? { picks: p, other } : { picks: p };
+  });
+}
+
+const liveIn = (list, id) => list.some((t) => t?.state === "live" && (bare(t.address) === id || t.name === id));
+
+// Runs one helper command for a live terminal. An AGY agent whose log the helper did not find is asked once more with
+// its log in a cache of our own (as the feed does), unless keys went out already.
+async function askCard({ terminal, cmd, more = [], env, exec, terminals, timeoutMs }) {
+  const id = typeof terminal === "string" ? bare(terminal) : "", no = (code, error) => ({ ok: false, code, terminal: id, error });
+  if (!ORCH_TERMINAL_RE.test(id)) return { no: no(400, "terminal must match " + ORCH_TERMINAL_RE.source) };
+  try {
+    const list = terminals ?? (await hcTerminals(exec));
+    if (!liveIn(list, id)) return { no: no(404, "terminal not live in hc: " + id) };
+    const ask = (...cache) => withTimeout(Promise.resolve().then(() => exec([modfeedBin(env), cmd, "--terminal", id, ...more, ...cache, "--home", herdrHome(env)])), timeoutMs);
+    let a = parseHelper(await ask());
+    if (!a.error && agyLost(a.lines) && !a.lines.some((l) => l.type === "done" && l.result === "sent")) {
+      const again = await withTimeout(withAgyCache({ terminal: id, env, exec }, (cache) => ask("--cache", cache)), timeoutMs).catch(() => null);
+      const b = again && parseHelper(again);
+      if (b && !b.error) a = b;
+    }
+    return a.error ? { no: no(502, a.error) } : { id, lines: a.lines };
+  } catch (e) { return { no: no(502, errOf(e)) }; }
+}
+
+// The card a live lead shows now: { ok, terminal, card } with card null when it waits for nothing. `all`: read every
+// question of a picker (walks its tabs: keys go out). `answers` (draft) and `question` (a full question kept from an
+// `all`): the helper re-checks `blocked` against them without keys.
+export async function readOrchCard({ terminal, all = false, answers = null, question = null, env = process.env, exec = spawnExec, terminals = null, timeoutMs = MODFEED_TIMEOUT_MS } = {}) {
+  const id = typeof terminal === "string" ? bare(terminal) : "", no = (error) => ({ ok: false, code: 400, terminal: id, error });
+  const more = [];
+  if (typeof all !== "boolean") return no("all must be a boolean");
+  if (all) more.push("--all");
+  if (answers !== null && answers !== undefined) {
+    try { more.push("--answers", JSON.stringify(cleanAnswers(answers, { draft: true }))); } catch (e) { return no(errOf(e)); }
+  }
+  if (question !== null && question !== undefined) {
+    const text = question && typeof question === "object" && !Array.isArray(question) && Array.isArray(question.questions) ? JSON.stringify(question) : "";
+    if (!text || text.length > CARD_QUESTION_MAX) return no("question must be a card's question object under " + CARD_QUESTION_MAX / 1024 + " KB");
+    more.push("--question", text);
+  }
+  const r = await askCard({ terminal, cmd: "card", more, env, exec, terminals, timeoutMs });
+  if (r.no) return r.no;
+  const line = r.lines.find((l) => l.type === "card");
+  const card = line?.kind ? (({ type, ...c }) => c)(line) : null;
+  return { ok: true, terminal: r.id, card };
+}
+
+// The helper's `done` line as an answer: sent, or why not (its result and message).
+function doneOf(r) {
+  if (r.no) return r.no;
+  const done = r.lines.find((l) => l.type === "done");
+  if (!done) return { ok: false, code: 502, terminal: r.id, error: "flockbook-modfeed did not say whether the keys went out" };
+  const result = String(done.result ?? "");
+  return { ok: true, terminal: r.id, sent: result === "sent", result, message: typeof done.message === "string" && done.message ? done.message : null };
+}
+
+const requestError = (request) => (typeof request === "string" && CARD_REQUEST_RE.test(request) ? null : "request must match " + CARD_REQUEST_RE.source);
+
+// Answers the question card `request` (answers: one { picks, other? } per question).
+export async function answerOrch({ terminal, request, answers, env = process.env, exec = spawnExec, terminals = null, timeoutMs = MODFEED_TIMEOUT_MS } = {}) {
+  const id = typeof terminal === "string" ? bare(terminal) : "", no = (error) => ({ ok: false, code: 400, terminal: id, error });
+  if (!ORCH_TERMINAL_RE.test(id)) return no("terminal must match " + ORCH_TERMINAL_RE.source);
+  const bad = requestError(request);
+  if (bad) return no(bad);
+  let list;
+  try { list = cleanAnswers(answers); } catch (e) { return no(errOf(e)); }
+  return doneOf(await askCard({ terminal: id, cmd: "answer", more: ["--request", request, "--answers", JSON.stringify(list)], env, exec, terminals, timeoutMs }));
+}
+
+// Allows (allow: true) or denies (false) the approval card `request`.
+export async function approveOrch({ terminal, request, allow, env = process.env, exec = spawnExec, terminals = null, timeoutMs = MODFEED_TIMEOUT_MS } = {}) {
+  const id = typeof terminal === "string" ? bare(terminal) : "", no = (error) => ({ ok: false, code: 400, terminal: id, error });
+  if (!ORCH_TERMINAL_RE.test(id)) return no("terminal must match " + ORCH_TERMINAL_RE.source);
+  const bad = requestError(request);
+  if (bad) return no(bad);
+  if (typeof allow !== "boolean") return no("allow must be true or false");
+  return doneOf(await askCard({ terminal: id, cmd: "approve", more: ["--request", request, allow ? "--allow" : "--deny"], env, exec, terminals, timeoutMs }));
 }
 
 // ── Pictures ────────────────────────────────────────────────────────────────────────────────────────────────────────

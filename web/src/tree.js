@@ -31,6 +31,9 @@ export function createTree({ feed, chat, orch, orchs, focus, setFocus, valid }) 
 
   // The Chat's workspace opens by itself (the first page too, whatever the scope); so does the path to a focused agent.
   createEffect(() => chat.repo, (r) => { if (r) expand(r); });
+  // A scope whose workspace leaves the Lead-mode rail (the mode turned on, or its last Lead gone) falls back to All Workspaces,
+  // so the Inbox never stays narrowed to a hidden one.
+  createEffect(() => orchMode() && ready() && Boolean(feed.repo()) && !spaces().has(feed.repo()), (hidden) => { if (hidden) feed.setRepo(""); });
   createEffect(focus, (id) => {
     const at = id && placeOf(all(), id);
     if (!at) return;
@@ -39,9 +42,11 @@ export function createTree({ feed, chat, orch, orchs, focus, setFocus, valid }) 
   });
 
   const scope = (r) => { feed.setRepo(r); setOrchPicked(false); setFocus(null); if (valid(r)) chat.pick(r); };
+  // Whatever is picked under a workspace takes the right column there, from All Workspaces too; only All itself widens it.
+  const follows = (r) => valid(r) && feed.repo() !== r;
   // Opens the Chat on one of its live agents (`id` null: the local session).
   const pickOrch = (r, id) => {
-    if (feed.repo() && feed.repo() !== r) feed.setRepo(r);
+    if (follows(r)) feed.setRepo(r);
     setOrchPicked(true);
     setFocus(null);
     if (r === chat.repo) return id && orch.select(id);
@@ -52,12 +57,10 @@ export function createTree({ feed, chat, orch, orchs, focus, setFocus, valid }) 
     spaces, directory: all, repos, current, orchRow, shells, terms,
     toggleShells: () => setShells((s) => !s),
     orchMode, noOrch: () => orchMode() && ready() && !spaces().size,
-    // A scope whose workspace leaves the rail falls back to All Workspaces, so the Inbox never stays narrowed to a hidden one.
     toggleOrchMode: () => {
       const on = !orchMode();
       writeOrchMode(localStorage, on);
       setOrchMode(on);
-      if (on && ready() && feed.repo() && !orchOnly(all()).has(feed.repo())) feed.setRepo("");
     },
     isOpen, isShut: (k) => shut().has(k),
     toggleFold: (k) => setShut((s) => (s.has(k) ? without(s, k) : withKey(s, k))),
@@ -65,10 +68,10 @@ export function createTree({ feed, chat, orch, orchs, focus, setFocus, valid }) 
     toggleSpace: (r) => fold(folds(), r, !isOpen(r)),
     scope: (r) => { if (r) expand(r); scope(r); },
     // A plain top-level session talks in the Chat like a Lead does; any other agent opens its WorkerView. An agent of another
-    // workspace takes a narrowed scope (and the Chat) along; All Workspaces stays All.
+    // workspace, or any agent under All Workspaces, takes the scope (and the Chat) to its workspace.
     pickAgent: (r, id) => {
       if (talks().has(id)) return pickOrch(r, id);
-      if (feed.repo() && feed.repo() !== r) scope(r);
+      if (follows(r)) scope(r);
       setFocus(id);
     },
     pickOrch,

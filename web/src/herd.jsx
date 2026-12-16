@@ -1,6 +1,6 @@
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, flush, onSettled } from "solid-js";
 import { ArrowLeft, ChevronRight, Layers, PanelLeftClose, Pencil, LoomrMark, LoomrWordmark, SquareTerminal } from "./icons.jsx";
-import { plain, clip, statusLed, age, handleOf } from "../../mods/spec01-panel/panel.js";
+import { plain, clip, taskStatus, age, handleOf } from "../../mods/spec01-panel/panel.js";
 import { ScrollArea, cn } from "./ui.jsx";
 import { Bang, Body, ConfirmPick, DecisionOptions, Dot, createPick } from "./bits.jsx";
 import { Composer } from "./chat.jsx";
@@ -304,15 +304,17 @@ function Step(props) {
   );
 }
 
+// props.thread pins a settled thread whose terminal is gone: its record only, read-only, never a live terminal that reuses the id.
 export function WorkerView(props) {
   let view;
   const threads = () => props.data?.threads ?? [];
-  const term = createMemo(() => (props.data?.terminals ?? []).find((t) => t.address === props.id) ?? { address: props.id });
-  const th = createMemo(() => threads().find((t) => t.thread === term().thread) ?? threads().find((t) => t.terminal === props.id));
+  const offline = () => Boolean(props.thread);
+  const term = createMemo(() => (offline() ? null : (props.data?.terminals ?? []).find((t) => t.address === props.id)) ?? { address: props.id });
+  const th = createMemo(() => (offline() ? threads().find((t) => t.thread === props.thread) : threads().find((t) => t.thread === term().thread) ?? threads().find((t) => t.terminal === props.id)));
   const events = createMemo(() => (th() ? props.data.events[th().thread] ?? [] : []));
   const intent = createMemo(() => events().find((e) => e.kind === "intent"));
   const open = createMemo(() => (th()?.status.startsWith("BLOCKED") ? events().findLast((e) => e.kind === "blocked") : null));
-  const led = () => termLed({ ...term(), thread: th()?.thread }, new Map(threads().map((t) => [t.thread, t])));
+  const led = () => (offline() ? "idle" : termLed({ ...term(), thread: th()?.thread }, new Map(threads().map((t) => [t.thread, t]))));
   let seen = { id: null, n: 0 };
   // Another worker opens at its goal; a new event on this one glides down to it.
   createEffect(() => [props.id, events().length], ([id, n]) => {
@@ -321,7 +323,7 @@ export function WorkerView(props) {
     seen = { id, n };
   });
   const procRows = () => [["address", term().address], ["agent", agentOf(term().agent)], ["status", term().status], ["cwd", term().cwd], ["turn", term().turn], ["where", term().where]].filter(([, v]) => v != null && v !== "");
-  const name = () => term().name || props.id;
+  const name = () => term().name || (offline() && th()?.thread) || props.id;
 
   return (
     <section aria-label="Worker view" data-worker={props.id} class="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -334,8 +336,8 @@ export function WorkerView(props) {
           <span class="min-w-0 truncate text-[13px] text-ink-3">{name()}</span>
           <Show when={term().agent}><span class="hidden shrink-0 text-[12px] text-ink-3 sm:inline">· {agentOf(term().agent)}</span></Show>
         </div>
-        <span class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[12px] font-[560] text-ink-2"><Dot led={led()} />{LED_LABEL[led()]}</span>
-        <button type="button" onClick={() => props.act.term(props.id)} class="ghost h-8 max-lg:h-10"><SquareTerminal />Terminal</button>
+        <span class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[12px] font-[560] text-ink-2"><Dot led={led()} />{offline() ? "Offline" : LED_LABEL[led()]}</span>
+        <Show when={!offline()}><button type="button" onClick={() => props.act.term(props.id)} class="ghost h-8 max-lg:h-10"><SquareTerminal />Terminal</button></Show>
       </div>
 
       <ScrollArea ref={(el) => (view = el)} class="fade-y min-h-0 flex-1">
@@ -350,11 +352,11 @@ export function WorkerView(props) {
                 <For each={procRows()}>{([k, v]) => <><dt class="font-mono text-[12px] leading-5 text-ink-3">{k}</dt><dd class="min-w-0 truncate font-mono text-[12px] leading-5 text-ink" title={String(v)}>{String(v)}</dd></>}</For>
               </dl>
               <p class="text-[12.5px] leading-relaxed text-ink-3">Runs on its own in Herdr Core, not bound to a Loomr thread. The box below types straight into its terminal; open Terminal for the raw screen.</p>
-              <button type="button" class="btn-soft w-fit" onClick={() => props.act.term(term().address)}><SquareTerminal />Terminal</button>
+              <Show when={!offline()}><button type="button" class="btn-soft w-fit" onClick={() => props.act.term(term().address)}><SquareTerminal />Terminal</button></Show>
             </div>
           }>
             <div data-goal class="flex min-w-0 flex-col gap-2">
-              <div class="kick mb-0"><span class={cn("dot", statusLed(th().status) === "blocked" ? "red" : statusLed(th().status) === "working" ? "green" : "")} /><b>Goal</b><span class="sep">·</span><span class="font-mono">{th().status}</span></div>
+              <div class="kick mb-0"><span data-thread-state={taskStatus(th()).label} class={cn("dot", { blocked: "red", working: "green", unverified: "amber" }[taskStatus(th()).tone] ?? "")} /><b>Goal</b><span class="sep">·</span><span>{taskStatus(th()).label}</span></div>
               <h2 class="text-[18px] leading-snug font-[640] tracking-[-0.01em] text-ink break-words [overflow-wrap:anywhere]">{th().title ?? th().thread}</h2>
               <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 text-[12px] text-ink-3">
                 <span class="font-mono text-ink-2">{th().thread}</span><span class="text-ink-4">·</span><span>#{th().repo}</span>
@@ -375,8 +377,10 @@ export function WorkerView(props) {
 
       <div class="shrink-0 px-3 pt-1.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] lg:px-8 lg:pb-[18px]">
         <div class="mx-auto w-full max-w-[720px]">
-          <Composer label={"Message " + name()} placeholder={th() ? "Reply to " + th().thread + " · sent to the terminal and logged" : "Send to terminal " + props.id}
-            onSend={(text) => (th() ? props.act.send(th().thread, text) : props.act.sendTerm(props.id, text))} />
+          <Show when={!offline()} fallback={<p data-offline-note class="py-2 text-center text-[12.5px] text-ink-3">@{props.id} is no longer live · read-only record</p>}>
+            <Composer label={"Message " + name()} placeholder={th() ? "Reply to " + th().thread + " · sent to the terminal and logged" : "Send to terminal " + props.id}
+              onSend={(text) => (th() ? props.act.send(th().thread, text) : props.act.sendTerm(props.id, text))} />
+          </Show>
         </div>
       </div>
     </section>

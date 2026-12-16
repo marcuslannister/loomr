@@ -5,7 +5,9 @@ import { firstLine } from "../mods/spec01-panel/panel.js";
 export const AGENTS = {
   claude: (model, prompt) => ["claude", ...(model ? ["--model", model] : []), prompt],
   codex: (model, prompt) => ["codex", ...(model ? ["-m", model] : []), prompt],
-  agy: (model, prompt) => ["agy", ...(model ? ["--model", model] : []), "-i", prompt],
+  // AGY asks to trust each new directory, and --dangerously-skip-permissions alone does not answer that (agy 1.5.30).
+  // The worktree is trusted through --settings, which lasts for this session and never touches the user's settings.json.
+  agy: (model, prompt, cwd) => ["agy", ...(model ? ["--model", model] : []), "--settings", JSON.stringify({ trustedWorkspaces: [cwd] }), "--dangerously-skip-permissions", "-i", prompt],
   pi: (model, prompt) => ["pi", ...(model ? ["--model", model] : []), prompt],
 };
 export const DEFAULT_ACCEPT = "Post evidence for each acceptance criterion in the thread.";
@@ -28,7 +30,7 @@ export function relatedThreads(target, threads, limit = 3) {
 export const relatedLines = (related) => related.length ? ["Related threads (loomr show <ID> as needed):", ...related.map((r) => "- [" + r.rel + "] " + r.thread + ": " + r.title)] : [];
 export const firstPrompt = (thread, accept, related = []) => [
   "You are the worker for thread " + thread + "." + (accept && accept !== DEFAULT_ACCEPT ? " Note: " + accept : ""),
-  "You own the implementation. Meet the acceptance criteria by the most efficient, accurate route. Raise `blocked` only for an irreversible action or conflicting requirements.",
+  "You own the implementation. Aim for the best first-principles solution without legacy baggage or compat shims inside your OWNS. Raise `blocked` only for an irreversible action or conflicting requirements.",
   "Run loomr show " + thread + " first: its intent and latest decision are the only requirements. Progress: loomr reply " + thread + " --kind progress. Evidence: loomr reply " + thread + " --kind evidence --cmd <command> --exit <code> --head <commit>. Decision needed: loomr reply " + thread + " --kind blocked --blocked-kind awaiting_approval --option <A> --option <B> --recommend <A>. Non-blocking environment or tool fault: log it with harness-friction --tool <name> \"<symptom>\" and keep going.",
   ...relatedLines(related),
 ].join("\n");

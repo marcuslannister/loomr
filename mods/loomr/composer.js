@@ -10,7 +10,7 @@ import { icon, SPIN_MS, revealTerminal } from "./state.js";
 import * as sidecar from "./sidecar.js";
 import { setting, textScale } from "./config.js";
 import { watchComposerQuote, skillList } from "./loomr.js";
-import { fuzzyCommands, mergeSkills, RECEIPT_STATE, receiptStuck, reconcileReceipts, userRowIds, filesLabel, receiptPreview, formatChatQuote, clipAnchor, bare, BOX_FULL, boxFull } from "./pure.js";
+import { fuzzyCommands, mergeSkills, RECEIPT_STATE, receiptStuck, reconcileReceipts, userRowIds, filesLabel, receiptPreview, formatChatQuote, clipAnchor, bare, BOX_FULL, boxFull, AGENT_ASKS, agentAsks } from "./pure.js";
 import { BUBBLE_PAD_X, BUBBLE_PAD_Y, BUBBLE_GAP, IMAGES_FS, bubbleWidth } from "./metrics.js";
 
 export const STATUS_MS = 5000;
@@ -22,6 +22,9 @@ export const NOT_SENT = "The message was not sent.";
 export const BOX_HAS_TEXT = "Not sent: the agent's box in the terminal already has text in it. Clear and resend erases that text, then sends this message.";
 export const BOX_KEPT = "Not sent: the text in the agent's box could not be cleared from here. Open the terminal, clear it there, then resend.";
 export const BOX_ASKS = "Not sent: the agent is waiting for an answer in the terminal. Open it and answer there, then resend.";
+// Retry while it still asks: nothing goes out (it would be refused again), and the line says so.
+export const STILL_ASKS = "Still not sent: the agent is still waiting for an answer in the terminal. Answer it there first, then retry.";
+const ASKED = { result: "failed", code: AGENT_ASKS, note: BOX_ASKS };
 // Emptying that box: Ctrl+K takes what is after the cursor and Ctrl+U what is before it, a line (or its break) a press; on
 // an empty box both do nothing, and neither stops the agent (Esc and Ctrl+C would). Checked in Claude Code, Codex and agy.
 // A draft longer than one round goes over several; the helper's own check before each send says when the box is empty.
@@ -462,13 +465,15 @@ export class Composer {
   async deliverReceipt(a, r, cx, clear = false) {
     const gone = () => !this.receiptsOf(a).includes(r);
     if (gone()) return;   // dismissed, or its row came, while it waited its turn
-    let out = await this.deliver(a, r.text, r.files, cx);
+    // An agent that asks something takes no text until it is answered (hc refuses it): nothing goes out.
+    let out = asksNow(a) ? ASKED : await this.deliver(a, r.text, r.files, cx);
     // Keys go out only right after the helper said "this agent's box has text" (so it is the same agent, at its box), and
     // never while it asks something: there they would answer. Then the same send again, which checks the box itself.
     for (let i = 0; clear && out.code === BOX_FULL; i++) {
-      const why = asksNow(a) ? BOX_ASKS : i < CLEAR_ROUNDS && await clearBox(a) ? null : BOX_KEPT;
+      if (asksNow(a)) { out = ASKED; break; }
+      const cleared = i < CLEAR_ROUNDS && await clearBox(a);
       if (gone()) return;
-      if (why) { out = { ...out, note: why }; break; }
+      if (!cleared) { out = { ...out, note: BOX_KEPT }; break; }
       out = await this.deliver(a, r.text, r.files, cx);
     }
     const { result, note, code } = out;
@@ -481,10 +486,12 @@ export class Composer {
   }
 
   // Retry: the same text and files again. When the agent's box is full a plain second send would fail the same way, so that
-  // one empties the box first ("Clear and resend").
+  // one empties the box first ("Clear and resend"). While the agent still asks something nothing goes out: it would be
+  // refused again.
   retryReceipt(a, id, cx) {
     const r = this.receiptsOf(a).find((x) => x.id === id);
     if (!r || !receiptStuck(r)) return null;
+    if (asksNow(a)) { Object.assign(r, { state: "failed", code: AGENT_ASKS, note: agentAsks(r) ? STILL_ASKS : BOX_ASKS }); cx?.notify?.(); return null; }
     r.at = Date.now(); r.seen = userRowIds(this.rowsOf?.(a));
     return this.sendReceipt(a, r, cx, boxFull(r));
   }
@@ -507,8 +514,10 @@ export class Composer {
     if (r.error || !done || !WENT_OUT.includes(done.result)) {
       if (fresh) this.onNewConversation?.(a, cx);
       const code = r.error?.code ?? done?.result ?? null;
-      return { result: "failed", code, note: fresh ? sidecar.NEW_CONVERSATION : moved ? sidecar.AGENT_CHANGED
-        : code === BOX_FULL ? BOX_HAS_TEXT : (r.error?.message ?? done?.message) || NOT_SENT };
+      if (fresh || moved) return { result: "failed", code, note: fresh ? sidecar.NEW_CONVERSATION : sidecar.AGENT_CHANGED };
+      // The helper refused because the agent asks something now ("herdr-core did not take the text"): say what to do.
+      if (!r.error && asksNow(a)) return ASKED;
+      return { result: "failed", code, note: code === BOX_FULL ? BOX_HAS_TEXT : (r.error?.message ?? done?.message) || NOT_SENT };
     }
     if (done.result === "unsubmitted") return { result: "unsubmitted", note: done.message || UNSUBMITTED };
     return { result: done.result, note: null };
@@ -541,7 +550,8 @@ export class Composer {
 
   // The receipts of `address` as bubbles at the bottom of its chat, right like the user's own rows: the text (and
   // its files), and under it how the send went in one muted line. Stuck ones say why, with Retry and ×; one the agent's
-  // full box stopped has no Retry (it could only fail again) but Clear and resend, and the way to the terminal.
+  // full box stopped has no Retry (it could only fail again) but Clear and resend, and the way to the terminal; one an
+  // agent's question stopped has Retry (for after the answer) and the way to the terminal, where it is answered.
   // `w`: the chat's reading column. Null when there are none.
   receiptsView(address, t, w) {
     const all = this.receiptsOf(address);
@@ -553,20 +563,21 @@ export class Composer {
     const again = (r) => (cx) => cx.spawn((cx) => this.retryReceipt(address, r.id, cx));
     const drop = (r) => act(`receipt-drop-${r.id}`, "×", (cx) => this.dropReceipt(address, r.id, cx), "Dismiss");
     const one = (r) => {
-      const stuck = receiptStuck(r), full = boxFull(r), files = filesLabel(r.files), text = receiptPreview(r.text);
+      const stuck = receiptStuck(r), full = boxFull(r), asks = agentAsks(r), wide = full || asks, files = filesLabel(r.files), text = receiptPreview(r.text);
       return v_flex().id(`receipt-${r.id}`).w_full().items_end().gap(4).py(6)
         .child(v_flex().max_w(bubbleWidth(w)).px(BUBBLE_PAD_X).py(BUBBLE_PAD_Y).gap(BUBBLE_GAP).rounded(16).bg(t.raised).text_color(t.foreground)
           .when(Boolean(text), (el) => el.child(div().text_size(16 * textScale()).child(text)))
           .when(Boolean(files), (el) => el.child(div().text_size(IMAGES_FS).text_color(t.muted).child(files))))
-        .child((full ? v_flex().items_end() : h_flex().items_center()).id(`receipt-state-${r.id}`).max_w(bubbleWidth(w)).gap(4).text_size(11.5)
+        .child((wide ? v_flex().items_end() : h_flex().items_center()).id(`receipt-state-${r.id}`).max_w(bubbleWidth(w)).gap(4).text_size(11.5)
           .text_color(stuck ? t.foreground : t.muted)
           .when(r.state === "sending" || r.state === "clearing", (el) => el.child(svg(icon("spinner")).size(10).text_color(t.dim).spin(SPIN_MS)))
           .child(h_flex().min_w(0).gap(6).items_center()
             .when(stuck, (el) => el.child(div().size(6).flex_none().rounded(3).bg(t.blocked)))
-            .child(div().min_w(0).when(!full, (el) => el.truncate()).child(stuck ? r.note || NOT_SENT : RECEIPT_STATE[r.state] ?? "")))
-          .when(stuck && !full, (el) => el.child(act(`receipt-retry-${r.id}`, "Retry", again(r))).child(drop(r)))
-          .when(full, (el) => el.child(h_flex().gap(4).items_center()
-            .child(act(`receipt-clear-${r.id}`, "Clear and resend", again(r), "Erases the text in the agent's box, then sends this message", true))
+            .child(div().min_w(0).when(!wide, (el) => el.truncate()).child(stuck ? r.note || NOT_SENT : RECEIPT_STATE[r.state] ?? "")))
+          .when(stuck && !wide, (el) => el.child(act(`receipt-retry-${r.id}`, "Retry", again(r))).child(drop(r)))
+          .when(wide, (el) => el.child(h_flex().gap(4).items_center()
+            .child(full ? act(`receipt-clear-${r.id}`, "Clear and resend", again(r), "Erases the text in the agent's box, then sends this message", true)
+              : act(`receipt-retry-${r.id}`, "Retry", again(r), "Sends it once the agent's question is answered"))
             .child(act(`receipt-terminal-${r.id}`, "Open terminal", () => revealTerminal(address)))
             .child(drop(r)))));
     };

@@ -3,13 +3,17 @@ import { nextSnoozeExpiry } from "../../mods/spec01-panel/panel.js";
 import { SNOOZE_KEY, snoozeStore } from "./snooze.js";
 import { leadsOf } from "./rail.js";
 import { ORCH_FEED_LIMIT, ORCH_LIST_MS, ORCH_POLL_MS, orchKey, pendingOf, pickOrch, prunePending } from "./orch.js";
+import { cardWanted, doneNote } from "./leadcard.js";
 
-const POLL_MS = 3000;
+// /api/state is pushed (/api/state/stream); it is polled every POLL_MS only while no stream is live. A live one is still
+// checked every SAFETY_MS: a phone that changed networks can hold a dead stream that never reports an error.
+const POLL_MS = 3000, SAFETY_MS = 30_000;
 
 export async function api(path, body) {
   const r = await fetch(path, body === undefined ? undefined : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   const j = await r.json().catch(() => ({ ok: false, error: "HTTP " + r.status }));
-  if (!r.ok || j.ok === false) throw Object.assign(new Error(j.error || "HTTP " + r.status), { step: j.step });
+  // step: which step failed; kind: why a send was refused (runtime.js SEND_NOTE); sent: the terminal the text reached even so.
+  if (!r.ok || j.ok === false) throw Object.assign(new Error(j.error || "HTTP " + r.status), { step: j.step, kind: j.kind ?? null, sent: j.sent ?? null });
   return j;
 }
 
@@ -86,21 +90,62 @@ export function createFeed() {
   const setRepo = (r) => { localStorage.setItem("loomr.repo", r); setRepoState(r); };
   // The scope only narrows the threads: the rail and a WorkerView always read `all`.
   const data = createMemo(() => { const d = all(), r = repo(); return d && r ? { ...d, repo: r, threads: d.threads.filter((t) => t.repo === r) } : d; });
-  let etag = null;
+  let etag = null, turn = 0, landed = 0, asked = 0;
   const load = async (force = false) => {
     if (!force && document.hidden) return;
+    const my = ++turn; // a push and a reload may overlap: an older answer never lands on a newer one
+    const late = () => my < landed || !(landed = my);
+    asked = Date.now();
     try {
       const r = await fetch("/api/state", { headers: etag && !force ? { "if-none-match": etag } : {} });
-      if (r.status === 304) return setError(null);
+      if (r.status === 304) { if (!late()) setError(null); return; }
       const body = await r.json();
+      if (late()) return;
       if (!r.ok) throw new Error(body.error || "HTTP " + r.status);
       etag = r.headers.get("etag");
       const scope = untrack(repo);
       if (scope && !body.repos.some((x) => x.repo === scope) && !body.terminals.some((t) => t.repo === scope || repoOfWhere(t) === scope)) setRepo("");
       setAll(body); setError(null);
-    } catch (err) { setError(err.message); }
+    } catch (err) { if (!late()) setError(err.message); }
   };
-  onSettled(() => { load(true); return every(POLL_MS, load); });
+  // One read at a time for the pushes: those that arrive meanwhile are one more read after it.
+  let want = null, pulling = false;
+  const pushed = async (tag) => {
+    want = { tag };
+    if (pulling) return;
+    pulling = true;
+    while (want) {
+      const { tag: now } = want;
+      want = null;
+      if (now && now === etag) setError(null); else await load();
+    }
+    pulling = false;
+  };
+  // The stream, only while the page is visible: a hidden tab would hold one of the browser's 6 connections to this host.
+  // It is live from its first message, not from its opening: a proxy that buffers it must not stop the polling.
+  // The browser reconnects by itself, and the next tick reopens a stream it gave up on.
+  let es = null, live = false;
+  const close = () => { es?.close(); es = null; live = false; };
+  const connect = () => {
+    if (document.hidden || typeof EventSource === "undefined" || (es && es.readyState !== EventSource.CLOSED)) return;
+    close();
+    const src = (es = new EventSource("/api/state/stream"));
+    src.onmessage = (ev) => { if (es === src) { live = true; pushed(JSON.parse(ev.data).etag); } };
+    src.onerror = () => { if (es === src) live = false; };
+  };
+  onSettled(() => {
+    let dead = false;
+    const begin = () => load(true).then(() => { if (!dead) connect(); });
+    const hide = () => { if (document.hidden) close(); };
+    begin();
+    document.addEventListener("visibilitychange", hide);
+    const stop = every(POLL_MS, (shown) => {
+      if (shown) return begin();
+      connect();
+      if (!live || Date.now() - asked >= SAFETY_MS) load();
+    });
+    return () => { dead = true; stop(); document.removeEventListener("visibilitychange", hide); close(); };
+  });
   return {
     all, data, error, repo, setRepo,
     reload: () => load(true),
@@ -187,6 +232,7 @@ export function createOrchs() {
 // while unknown, tells which have workers), /api/orch/feed is polled
 // every ORCH_POLL_MS with an ETag while the page is visible, /api/orch/send types into it. No live one: list stays [].
 // A send is optimistic: its bubble shows at once, settles into the echoed feed row, and on a failed send stays with Retry.
+const CARD_BLANK = { card: null, kept: null, draft: null, busy: false, read: false, note: "", error: "", sent: {} };
 const ORCH_BLANK = { loaded: false, list: [], terminal: null, rows: [], status: null, error: null, fed: false, pending: [], note: "" };
 export function createOrch(repo, terms) {
   const [s, setS] = createSignal({ ...ORCH_BLANK, repo: null });
@@ -219,17 +265,20 @@ export function createOrch(repo, terms) {
     return () => { dead = true; relist.delete(load); stop(); };
   });
 
+  // Every poll, a changed feed or not (304), weighs the pending sends: echoed ones go, ones past PENDING_TTL_MS turn failed.
+  const expire = (rows) => setS((o) => { const next = prunePending(o.pending, rows ?? o.rows, Date.now()); return next === o.pending ? o : { ...o, pending: next }; });
   const pull = async (t, force = false) => {
     if (!t || (!force && document.hidden)) return;
     try {
       const r = await fetch("/api/orch/feed?terminal=" + encodeURIComponent(t) + "&limit=" + ORCH_FEED_LIMIT, { headers: etag && !force ? { "if-none-match": etag } : {} });
-      if (terminal() !== t || r.status === 304) return;
+      if (terminal() !== t) return;
+      if (r.status === 304) return expire();
       const j = await r.json().catch(() => ({ ok: false, error: "HTTP " + r.status }));
       if (terminal() !== t) return;
       etag = r.headers.get("etag");
       if (!j.ok) return patch({ error: j.error || "HTTP " + r.status, fed: true });
       patch((o) => ({ rows: j.rows ?? [], status: j.status ?? o.status, error: null, fed: true, pending: prunePending(o.pending, j.rows ?? []) }));
-    } catch (err) { if (terminal() === t) patch({ error: err.message }); }
+    } catch (err) { if (terminal() === t) { patch({ error: err.message }); expire(); } }
   };
   createEffect(terminal, (t) => {
     etag = null;
@@ -242,6 +291,8 @@ export function createOrch(repo, terms) {
   const fire = async (p) => {
     try {
       await api("/api/orch/send", { terminal: p.terminal, text: p.raw, ...(p.files?.length ? { files: p.files.map((f) => f.path) } : {}) });
+      // The echo's clock starts once hc took the text, not when the send began.
+      if (terminal() === p.terminal) mark(p.id, { at: Date.now() });
       etag = null; pull(p.terminal, true); setTimeout(() => pull(p.terminal, true), 900);
     } catch (err) { if (terminal() === p.terminal) mark(p.id, { failed: true, error: err.message }); }
   };
@@ -257,8 +308,8 @@ export function createOrch(repo, terms) {
   const retry = (id) => {
     const p = s().pending.find((x) => x.id === id);
     if (!p || !p.failed) return;
-    const q = { ...p, failed: false, error: null, at: Date.now() };
-    mark(id, { failed: false, error: null, at: q.at });
+    const q = { ...p, failed: false, unconfirmed: false, error: null, at: Date.now() };
+    mark(id, { failed: false, unconfirmed: false, error: null, at: q.at });
     fire(q);
   };
   const discard = (id) => patch((o) => ({ pending: o.pending.filter((x) => x.id !== id) }));
@@ -268,12 +319,92 @@ export function createOrch(repo, terms) {
     patch((o) => ({ ...ORCH_BLANK, repo: o.repo, loaded: true, list: o.list, terminal: t }));
   };
   const live = createMemo(() => list().find((o) => o.terminal === terminal()) ?? null);
+  const status = () => view().status ?? live()?.status ?? null;
+
+  // The lead's card (an approval or a question), read only while it is wanted: the lead shows blocked, or its log ends with a
+  // pending perm/question row; an idle lead costs no card poll. `kept`: a full question (Show all, or a screen- picker) the
+  // helper re-checks `blocked` against, with the draft answers, without keys. `sent`: requests answered here, read-only
+  // until the agent moves on. Keys go out only on a click: Show all, Send answer, Allow, Deny.
+  const [cs, setCs] = createSignal({ t: null, ...CARD_BLANK });
+  const card = createMemo(() => (cs().t === terminal() ? cs() : { t: terminal(), ...CARD_BLANK }));
+  const setCard = (t, p) => setCs((o) => { const base = o.t === t ? o : { t, ...CARD_BLANK }; return { ...base, ...(typeof p === "function" ? p(base) : p) }; });
+  const wanted = createMemo(() => Boolean(terminal()) && cardWanted(view().rows, status()));
+  let cardTurn = 0, reading = 0;
+  const readCard = async (t, force = false) => {
+    if (!t || (!force && (reading || document.hidden))) return;
+    const c0 = untrack(card);
+    if (c0.busy && !force) return;
+    const my = ++cardTurn;
+    reading++;
+    try {
+      const draft = c0.draft && c0.card && c0.draft.request === c0.card.request ? c0.draft.answers : null;
+      const j = c0.kept || draft
+        ? await api("/api/orch/card", { terminal: t, ...(c0.kept ? { question: c0.kept.question } : {}), ...(draft ? { answers: draft } : {}) })
+        : await api("/api/orch/card?terminal=" + encodeURIComponent(t));
+      if (my !== cardTurn || untrack(terminal) !== t) return;
+      setCard(t, (o) => {
+        let next = j.card ?? null;
+        // The picker shows one question at a time: the full set read with Show all stays while the request does.
+        if (next && o.kept && next.request === o.kept.request && next.unread > 0) next = o.kept;
+        const kept = next && next.kind === "question" && !next.unread && ((o.kept && o.kept.request === next.request) || String(next.request).startsWith("screen-")) ? next : null;
+        const fresh = next?.request !== o.card?.request;
+        return { card: next, kept, read: true, error: "", ...(fresh ? { draft: null, ...(next ? { note: "" } : {}) } : {}) };
+      });
+    } catch (err) { if (my === cardTurn && untrack(terminal) === t) setCard(t, { read: true, error: err.message }); }
+    finally { reading--; }
+  };
+  createEffect(() => [terminal(), wanted()], ([t, want]) => {
+    if (!t) return;
+    if (!want) { setCard(t, (o) => (o.card || o.note || o.kept ? { card: null, kept: null, note: "", draft: null, read: false } : {})); return; }
+    readCard(t, true);
+    return every(ORCH_POLL_MS, (force) => readCard(t, force));
+  });
+  // One action on the card at a time; reads that began before it are dropped, and the card and the feed are read again after.
+  const act = async (run, label) => {
+    const t = terminal(), c0 = untrack(card);
+    if (!t || c0.busy || !c0.card) return null;
+    ++cardTurn;
+    setCard(t, { busy: true, note: "" });
+    let out = null, note = "";
+    try { out = await run(c0.card, t); note = doneNote(out); }
+    catch (err) { note = (label ?? "The answer") + " did not go out · " + err.message; }
+    setCard(t, (o) => ({ busy: false, ...(out?.sent ? { card: null, kept: null, draft: null, sent: { ...o.sent, [c0.card.request]: Date.now() } } : {}) }));
+    if (out) { etag = null; pull(t, true); setTimeout(() => pull(t, true), 900); }
+    await readCard(t, true);
+    if (out?.result === "changed" && !out.message && !untrack(card).card) note = "The screen changed. Answer in the terminal.";
+    setCard(t, { note });
+    return out;
+  };
+  const answerCard = (answers) => act((c, t) => api("/api/orch/answer", { terminal: t, request: c.request, answers }), "The answer");
+  const approveCard = (allow) => act((c, t) => api("/api/orch/approve", { terminal: t, request: c.request, allow }), allow ? "Allow" : "Deny");
+  // "Show all N questions": walks the picker's tabs (keys go out, on this click only) and keeps the full question.
+  const showAll = async () => {
+    const t = terminal(), c0 = untrack(card);
+    if (!t || c0.busy || !(c0.card?.unread > 0)) return;
+    ++cardTurn;
+    setCard(t, { busy: true, note: "" });
+    let note = "";
+    try {
+      const j = await api("/api/orch/card", { terminal: t, all: true });
+      if (j.card?.kind === "question" && j.card.request === c0.card.request && !j.card.unread) setCard(t, { card: j.card, kept: j.card });
+      else note = "Could not read the other questions. Answer them in the agent's terminal.";
+    } catch (err) { note = "Could not read the other questions · " + err.message; }
+    setCard(t, { busy: false, note });
+  };
+  // The answers typed so far: the next read asks the helper whether the terminal could take them (`blocked`).
+  const setDraft = (request, answers) => {
+    const t = terminal(), c0 = untrack(card);
+    if (!t || JSON.stringify(c0.draft ?? null) === JSON.stringify(answers ? { request, answers } : null)) return;
+    setCard(t, { draft: answers ? { request, answers } : null });
+  };
   return {
     get repo() { return repo(); }, get terminal() { return terminal(); }, get live() { return live(); },
     get loaded() { return view().loaded; }, get list() { return list(); }, get rows() { return view().rows; },
-    get status() { return view().status ?? live()?.status ?? null; }, get error() { return view().error; }, get fed() { return view().fed; },
+    get status() { return status(); }, get error() { return view().error; }, get fed() { return view().fed; },
     get pending() { return view().pending; }, get note() { return view().note; },
-    send, retry, discard, select, reload: () => pull(terminal(), true),
+    get card() { return card().card; }, get cardNote() { return card().note; }, get cardBusy() { return card().busy; }, get cardRead() { return card().read; },
+    get cardError() { return card().error; }, get cardSent() { return card().sent; }, get cardWanted() { return wanted(); },
+    send, retry, discard, select, reload: () => pull(terminal(), true), answerCard, approveCard, showAll, setDraft,
   };
 }
 

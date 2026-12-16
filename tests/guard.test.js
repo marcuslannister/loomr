@@ -280,12 +280,12 @@ test("brief hook: an armed lead gets SessionStart JSON carrying the L0 brief of 
   expect(r.code).toBe(0);
   const { hookSpecificOutput: h } = JSON.parse(r.out);
   expect(h.hookEventName).toBe("SessionStart");
-  expect(h.additionalContext).toContain("L0 brief · proj · ");
+  expect(h.additionalContext).toContain("L0 brief · proj\n");
   expect(h.additionalContext).toContain("  P1 cursor:");
   expect(h.additionalContext).not.toContain("E1");
   expect(h.additionalContext).toContain("L1: loomr show <T> --since <cursor>");
   const all = JSON.parse((await cli(b, ["guard", "brief"], start(b, { cwd: b.home }))).out).hookSpecificOutput.additionalContext;
-  expect(all).toContain("L0 brief · all repos · ");
+  expect(all).toContain("L0 brief · all repos\n");
   expect(all).toContain("E1");
 });
 

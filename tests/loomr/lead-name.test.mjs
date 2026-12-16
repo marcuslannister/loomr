@@ -6,8 +6,8 @@ import { fake, log, reset } from "./stub/herdr.mjs";
 import { textOf, byId } from "./stub/ui.mjs";
 import { fakeCx } from "./fake-cx.mjs";
 import { agent, space } from "./fixtures.mjs";
-import { readMarkers, repeatTags } from "../../mods/loomr/pure.js";
-import { agentLabel, isOrch } from "../../mods/loomr/loomr.js";
+import { readMarkers, repeatTags, agentTitle, tabTitle } from "../../mods/loomr/pure.js";
+import { agentLabel, isOrch, renameLead } from "../../mods/loomr/loomr.js";
 import { SideView } from "../../mods/loomr/side.js";
 import { act, takeLeadRename, tabItems } from "../../mods/loomr/menu.js";
 
@@ -38,6 +38,45 @@ test("readMarkers: a guarded terminal, its name, and a name-only marker that nev
     's-4\t{"guard":false,"terminal":"t4","name":"Odd"}', "s-5\tnot json", "s-6\tnull", '{"terminal":"t7"}', "",
   ].join("\n"));
   assert.deepEqual([[...ids], names], [["t1", "t2", "t7"], { t1: "Atlas", t3: "Nova", t4: "Odd" }]);
+});
+
+test("readMarkers: the folder a Lead was started in, by terminal", () => {
+  const { cwds } = readMarkers('s-1\t{"terminal":"hc:t1","cwd":"/w/app","repo":"app"}\ns-2\t{"terminal":"t2"}\ns-3\t{"terminal":"t3","cwd":7}\n');
+  assert.deepEqual(cwds, { t1: "/w/app" });
+});
+
+test("a title never takes the folder the terminal was opened in over the one its agent works in", () => {
+  const a = { address: "hc:t303", space_name: "loomr", tab_name: "1", pane_name: null, ...AGY }, tab = { id: "x", name: "1", named: false };
+  const stale = { address: "t303", agent: "antigravity", cwd: "/Users/victor/商务中心/roubao" };
+  const lead = { orchestrator: true, cwd: "/Users/victor/loomr" };
+  assert.equal(agentTitle(a, stale, lead), "LEAD");
+  assert.equal(tabTitle(tab, a, stale, lead), "LEAD");
+  // The marker beats the running program's folder, which beats hc's own.
+  assert.equal(agentTitle(a, { ...stale, foreground: { cwd: "/w/other" } }, lead), "LEAD");
+  assert.equal(agentTitle(a, { ...stale, foreground: { cwd: "/Users/victor/loomr" } }, { orchestrator: true }), "LEAD");
+  assert.equal(agentTitle(a, { ...stale, foreground: { cwd: "/w/loomr-fix" } }), "loomr-fix");
+  assert.equal(agentTitle(a, { ...stale, foreground: {} }), "roubao");
+  assert.equal(agentTitle(a, stale, { cwd: "/w/left-over" }), "roubao", "a marker folder is a Lead's only");
+  // Names somebody gave, and a folder that says more than the space's name, read as before.
+  assert.equal(agentTitle(a, { ...stale, name: "desk" }, lead), "desk");
+  assert.equal(agentTitle({ ...a, pane_name: "审稿" }, stale, lead), "审稿");
+  assert.equal(tabTitle({ ...tab, name: "发版", named: true }, a, stale, lead), "发版");
+  assert.equal(agentTitle(a, stale, { ...lead, cwd: "/w/loomr-hotfix" }), "loomr-hotfix");
+});
+
+test("the sidebar reads a Lead's folder from its marker, and a rename keeps it", async () => {
+  fake.shared = {};
+  fake.terminals = [term("t1", { cwd: "/w/roubao" }), term("t2", { cwd: "/w/roubao" }), term("t3", { cwd: "/w/roubao" })];
+  answers({ code: 0, stdout: '{"ok":true}', stderr: "" }, 's-1\t{"terminal":"t1","cwd":"/w/app"}\n');
+  const { el } = view(); el(); await tick();
+  assert.deepEqual(fake.shared["loomr.guarded"].cwds, { t1: "/w/app" });
+  assert.equal(rowText(el(), 1), "LEAD agy");
+  assert.equal(agentLabel(fake.agents[2]), "roubao", "a plain session has no marker");
+  // The read after a rename has not answered yet.
+  fake.exec = (cmd) => (cmd === "loomr" ? { code: 0, stdout: "", stderr: "" } : new Promise(() => {}));
+  renameLead("t1", ""); await tick();
+  assert.equal(renames().length, 1);
+  assert.equal(rowText(el(), 1), "LEAD agy");
 });
 
 test("repeatTags: numbered by terminal id inside one workspace, a lone one not at all", () => {

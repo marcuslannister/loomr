@@ -120,7 +120,7 @@ check() {
   note "2 builds and web/dist/index.html agree, sha1 $a"
 
   STAGE='test'
-  run "bun test --timeout 30000 failed" sealed bun test --timeout 30000
+  run "bun test --timeout 30000 failed" sealed bun test --timeout 30000 --parallel=8
   { grep -Eq '^ *[1-9][0-9]* pass' "$LOG" && grep -Eq '^ *0 fail' "$LOG"; } || fail "bun test exited 0 without reporting passes and 0 fail" "$LOG"
   note "$(grep -E '^ *[0-9]+ (pass|skip|fail)' "$LOG" | tr -s ' \n' ' ')"
 

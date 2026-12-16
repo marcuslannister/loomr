@@ -1,6 +1,6 @@
 # Loomr
 
-Loomr is a three-column desk for running one Lead agent and its parallel workers. On the left, every workspace with its Lead, its workers as a tree, and a red `!` on whatever is waiting for you. In the middle, a clean chat with the agent you picked, where background traffic folds into small chips and an approval is one click. On the right, an Inbox of decisions waiting on you and a searchable list of every Thread. It is white paper, ink and greys, with two status colors: red for "needs you", green for "done".
+Loomr is a three-column desk for running one Lead agent and its parallel workers. On the left, every workspace with its Lead, its workers as a tree, and a red `!` on whatever is waiting for you. In the middle, a clean chat with the agent you picked, where background traffic folds into small chips and an approval is one click. On the right, an Inbox of decisions waiting on you and a searchable list of every Thread. It is white paper, ink and greys, with three status colors: red for "needs you", green for done or live work, and amber, in Threads only, for work nobody has verified yet.
 
 ![Loomr](preview.png)
 
@@ -33,7 +33,7 @@ Left to right, split by 1px `border` lines. There is no title bar; the macOS win
 1. A 56px header: the sidebar button, then at the right the terminal and Resources buttons, each 28px round. Resources carries a count of new items.
 2. `New tab`, a 30px row.
 3. `Workspaces` heading with a 20px-high `Lead` pill and a `+` for a new workspace.
-4. The workspaces. Each is a 34px pill-shaped row: fold chevron, name (13.5px), one status mark per tab (all of them up to 5, else 3 and `+N`), and the red badge if something inside needs you.
+4. The workspaces. Each is a 34px pill-shaped row: fold chevron, one status mark for the whole workspace, name (13.5px), and at the right the red badge if something inside needs you. The mark sits in the column of the Lead rows' marks below, so the names line up; its slot stays empty when there is no status.
 5. Under an open workspace, Leads come first: 30px rows with a bold name, an outlined `LEAD` badge and the engine (`claude`, `agy`, `codex`, `pi`). A Lead with nothing to name it by is simply called `LEAD`, with no second badge; two that read the same get `#1`, `#2`. Workers hang below in 26px rows joined by 1.5px rounded tree lines, even when a worker's own tab is in another worktree's workspace.
 6. Every other tab goes under `Sessions (N)`, a 28px header that folds.
 7. At the bottom, `Loomr` (this mod's settings) and `Settings` (Herdr's own).
@@ -49,7 +49,11 @@ Left to right, split by 1px `border` lines. There is no title bar; the macOS win
 
 - A 56px header with two 28px pill tabs, `Inbox` (with its count) and `Threads`, and at the right the project scope, such as `acme-api ▾`.
 - **Inbox** holds only the decisions waiting on you. A card has the title (14px semibold), what kind of answer it wants, its age, the reason, the options as 38px-high buttons with one marked `Recommended`, a `Reply · Enter to send` box, then `Quote`, `1d` and `3d`.
-- **Threads** has a 34px search pill, then `Active` opened as full cards, and `Recent`, `Stalled`, `Snoozed`, `Older` and `Queued` folded to one header line each. Opened groups list 36px one-line rows. Every group shows 5, then `Show more`.
+- **Threads** has a 34px search pill, then one group per thread state (see Thread states):
+  - `Live`, open, as full cards. With none, a quiet `Nothing live` line takes its place.
+  - `Unverified`, open, as 36px one-line rows (title, an amber 6px dot, age), newest activity first. It shows every row active in the last 48 hours and at least 5, then one `+N older` row that opens the rest.
+  - `Verified` and `Snoozed`, folded to one 30px header line each, `Verified (N)` with a `▾`. Opened, they list one-line rows: 5, then `Show more`.
+  - A one-line row opens into its full card in place; its `▴` folds it back. A search lists every match under `Inbox`, `Live`, `Unverified`, `Verified` and `Snoozed`, all open.
 
 ## How it behaves
 
@@ -62,11 +66,25 @@ Left to right, split by 1px `border` lines. There is no title bar; the macOS win
 | `done` | a 13px green check | nothing extra |
 | `idle` (or unknown) | a 12px empty ring in `dim` | nothing extra |
 
+A workspace's own mark folds every status in it, Leads, sessions and workers, a worker whose tab sits in another worktree's workspace included: `working` while anything works, else `blocked` while anything waits, else `done` when every status is done, else none.
+
 The red badge is 16px high with bold 11px text: `!` for one, `! N` for more. It shows at three levels, so a fold never hides a question:
 
 1. **The agent's row**, counting workers folded under it.
 2. **The workspace row**, open or folded, and the `Sessions` header while it is folded.
 3. **The `Lead` pill**, when Lead mode hides a workspace with something blocked in it. Its tooltip is `Blocked in a hidden workspace`.
+
+### Thread states
+
+Loomr derives each thread's state from facts; no agent sets it. The right panel and the web page share the rule.
+
+| State | When | Looks |
+| --- | --- | --- |
+| `Live` | its worker is working right now: hc reports the terminal `working`. With no hc status yet, a live terminal counts until its worker hands in evidence or asks. | green dot (`#16865a` light, `#3fb37f` dark), full card |
+| `Unverified` | neither Live nor Verified | amber dot (`#d97706` light, `#f0a840` dark) |
+| `Verified` | a passing `loomr verify` names the thread's evidence head. Evidence alone never makes it Verified. | grey `✓` |
+
+`Blocked` is a flag over a state, not a state. A thread that asks you goes to the Inbox. A worker stuck on a terminal prompt shows a red `Blocked` badge (`#e5484d`) over its state. A retired thread has no state and is hidden.
 
 ### Sidebar
 
@@ -90,10 +108,10 @@ The red badge is 16px high with bold 11px text: `!` for one, `! N` for more. It 
 ### Inbox and Threads
 
 - Click an option to answer. It goes to the worker's terminal and is recorded on the thread. A line under the header confirms it for 3 seconds.
-- `1d` and `3d` snooze a decision; it comes back by itself, or with `Unsnooze` in Threads.
+- `1d` and `3d` snooze a decision: it leaves the Inbox for Threads' `Snoozed` group, which counts down, and comes back by itself or with `Unsnooze`. An empty Inbox says `No pending decisions`, with `N snoozed · View` when some wait.
 - `Quote` puts the thread into the composer, going to the workspace's Lead first if another agent is shown.
 - The scope follows the workspace you are in, when a project has its name. Click the scope to open a drawer of 24px chips: `All` and every project, each with its blocked count. `+N` beside the scope counts decisions in other projects.
-- `@terminal` goes to that worker. `N events` opens the thread's history. A stalled thread has `Withdraw`, which asks once more before it acts.
+- `@terminal` goes to that worker. `N events` opens the thread's history. Every Unverified card has `Withdraw`, which asks once more before it acts.
 
 ### Keys
 
@@ -137,7 +155,7 @@ root       row, titlebar none, traffic_lights [18, 22], background canvas,
 
 ### Themes
 
-The layout names `flockbook-light` and `flockbook`. The repo's own `themes/` (`linear-light`, `linear-dark`, `glass`, `spec01`) belong to its other layouts. The right panel takes its colors from the Herdr theme in use, unlike the other two columns.
+The layout names `flockbook-light` and `flockbook`, Flockbook's themes; the repo ships no theme of its own. The right panel takes its colors from the Herdr theme in use, unlike the other two columns; only its fixed colors (Live green, Unverified amber, the terminal-prompt red) stay the same on every theme.
 
 ### `herdr` functions and commands
 
@@ -165,7 +183,7 @@ The layout names `flockbook-light` and `flockbook`. The repo's own `themes/` (`l
 - Clone to `~/loomr` and run `./install.sh`. The path matters: the right panel has `~/loomr/bin/loomr` and `~/loomr/.state` hard-coded.
 - `install.sh` downloads the `flockbook-modfeed` binary if it is missing and refuses it unless its SHA256 matches. `LOOMR_SKIP_MODFEED=1` skips the download, and then the chat cannot read any agent.
 - The `flockbook` and `flockbook-light` themes and the `new-menu` mod are not in this repo, and `install.sh` does not add them. Without the themes, pick others in Herdr or name your own in the layout.
-- `install.sh` adds `layout:loomr` keys only by copying an existing `layout:flockbook` or `layout:loomr-flockbook` section. Without Flockbook there is none, so add the keys yourself, as `loomr.<command>`: `terminal`, `sidebar`, `settings`, `resources`, `find`, `find-next`, `find-prev`, `text-smaller`, `text-larger`, `text-default`, `move-left`, `move-right`.
+- `install.sh` links `layouts/loomr.json` only together with the `loomr` mod, and adds `layout:loomr` keys only by copying an existing `layout:flockbook` section. Without Flockbook there is none, so add the keys yourself, as `loomr.<command>`: `terminal`, `sidebar`, `settings`, `resources`, `find`, `find-next`, `find-prev`, `text-smaller`, `text-larger`, `text-default`, `move-left`, `move-right`.
 - The file picker is macOS only. On Linux the `+` is not drawn; drop or paste files instead.
 
 **What a fresh build gets wrong**
@@ -180,10 +198,9 @@ The layout names `flockbook-light` and `flockbook`. The repo's own `themes/` (`l
 
 **Limits and dead ends**
 
-- With the two Flockbook themes, `blocked` is the same color as the text, so the right panel is monochrome and its Inbox count is not red. The one exception is a worker stuck on a terminal prompt, always `#e5484d`. A theme with its own `blocked` color brings the red back.
+- With the two Flockbook themes, `blocked` is the same color as the text, so the right panel's Inbox count is not red. Its only colors are the fixed ones: Live green, Unverified amber and `#e5484d` for a worker stuck on a terminal prompt. A theme with its own `blocked` color brings the red back.
 - Keys copied from Flockbook include `loomr.needs` and `loomr.overview`. They do nothing here.
 - The panel refreshes every 5 seconds and when the ledger changes; the chat asks every 2 seconds.
-- A third panel view, `okr`, has no tab. Only a `spec01-panel.okr` key or `herdr-app do spec01-panel.okr` opens it.
 - `preview.png` is Loomr's web page (`loomr serve`) with demo data. It has the same three columns, but details differ from the desktop layout: the logo, the `All Workspaces` row and the decision card inside the chat are web only. In the desktop layout, thread decisions are answered in the Inbox; the chat's cards are the agent's own approvals and questions.
 
 ## Done when

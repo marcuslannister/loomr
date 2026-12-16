@@ -56,7 +56,7 @@ else
   install_modfeed
 fi
 
-mkdir -p "$dst/layouts" "$dst/themes" "$dst/mods"
+mkdir -p "$dst/layouts" "$dst/mods"
 # Build to a temp name, then rename over bin/loomr: rename(2) is atomic, so a running or just-launched loomr never sees a half-written binary.
 tmp="$src/bin/loomr.tmp.$$"
 bun build --compile --minify --bytecode "$src/cli/feed.js" --outfile "$tmp" >/dev/null
@@ -77,12 +77,35 @@ link() {
   echo "linked $2 -> $1"
 }
 
-for old in "$dst"/mods/spec01-*; do
+# A mod this checkout no longer has (no main.js) can still hold what install.sh and Herdr generated in it, all gitignored
+# and so left by git: kit/, gpui-kit.d.ts, jsconfig.json. They go, and the folder too once empty.
+for dir in "$src"/mods/*/; do
+  dir=${dir%/}
+  [ -f "$dir/main.js" ] && continue
+  for junk in "$dir/kit" "$dir/gpui-kit.d.ts" "$dir/jsconfig.json"; do
+    [ -e "$junk" ] || continue
+    rm -rf "$junk"
+    echo "pruned $junk"
+  done
+  if rmdir "$dir" 2>/dev/null; then echo "pruned $dir"; fi
+done
+# What an older install linked from this checkout and the checkout no longer has: a layout or theme link whose file is
+# gone, a mod link whose folder has no main.js (left behind or not).
+for old in "$dst"/layouts/*.json "$dst"/themes/*.json "$dst"/mods/*; do
   [ -L "$old" ] || continue
+  case "$old" in
+    "$dst"/mods/*) [ -f "$old/main.js" ] && continue ;;
+    *) [ -e "$old" ] && continue ;;
+  esac
   case "$(readlink "$old")" in
-    "$src"/mods/*) if [ ! -f "$old/main.js" ]; then rm "$old"; echo "pruned $old"; fi ;;
+    "$src"/*) rm "$old"; echo "pruned $old" ;;
   esac
 done
+# The loomr-flockbook copy an older install built from Flockbook, only with its own mark: no layout uses it now.
+if [ -f "$dst/mods/loomr-flockbook/.loomr-flockbook" ]; then
+  rm -rf "$dst/mods/loomr-flockbook"
+  echo "pruned $dst/mods/loomr-flockbook"
+fi
 
 mkdir -p "$HOME/.local/bin"
 link "$src/bin/loomr" "$src/bin/loom"
@@ -91,26 +114,19 @@ link "$src/bin/loomr" "$HOME/.local/bin/loomr"
 link "$src/bin/loomr" "$HOME/.local/bin/loom"
 link "$src/bin/loomr" "$HOME/.local/bin/feed"
 
-# loomr-flockbook: a patched copy of the installed Flockbook (mods/loomr-flockbook/patch.js). Flockbook's own folder
-# and layout are only read. No Flockbook here: neither the mod nor its layout.
-if [ -f "$dst/mods/flockbook/main.js" ]; then
-  bun "$src/mods/loomr-flockbook/patch.js" "$dst"
-else
-  echo "skip   loomr-flockbook: no Flockbook in $dst/mods/flockbook"
-fi
-
-# loomr: the native Herdr mod in this repo (mods/loomr, built on Flockbook, MIT), linked in place (never copied).
-# LOOMR_MOD_SRC overrides the source, e.g. to try a mod checkout elsewhere.
+# loomr: the native Herdr mod in this repo (mods/loomr, built on Flockbook, MIT), linked in place (never copied), and
+# layouts/loomr.json, the one layout, which needs it. LOOMR_MOD_SRC overrides the mod's source, e.g. a mod checkout elsewhere.
 loomr_mod="${LOOMR_MOD_SRC:-$src/mods/loomr}"
 if [ -f "$loomr_mod/main.js" ]; then
   link "$loomr_mod" "$dst/mods/loomr"
+  link "$src/layouts/loomr.json" "$dst/layouts/loomr.json"
   bun -e '
     const fs = require("fs"), p = process.argv[1];
     const keys = fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, "utf8")) : {};
     if (keys["layout:loomr"]) process.exit(0);
-    const from = keys["layout:loomr-flockbook"] ?? keys["layout:flockbook"];
+    const from = keys["layout:flockbook"];
     if (!from) process.exit(0);
-    const map = (v) => (typeof v === "string" ? v.replace(/^(loomr-flockbook|flockbook)\./, "loomr.") : v);
+    const map = (v) => (typeof v === "string" ? v.replace(/^flockbook\./, "loomr.") : v);
     keys["layout:loomr"] = Object.fromEntries(Object.entries(from).map(([k, v]) => [k, map(v)]));
     fs.writeFileSync(p + ".tmp", JSON.stringify(keys, null, 2) + "\n");
     fs.renameSync(p + ".tmp", p);
@@ -120,20 +136,16 @@ else
   echo "skip   loomr: no mod at $loomr_mod"
 fi
 
-for kind in layouts themes; do
-  for f in "$src/$kind"/*.json; do
-    [ "$(basename "$f")" = loomr-flockbook.json ] && [ ! -d "$dst/mods/loomr-flockbook" ] && continue
-    [ "$(basename "$f")" = loomr.json ] && [ ! -e "$dst/mods/loomr" ] && continue
-    link "$f" "$dst/$kind/$(basename "$f")"
-  done
-done
-for mod in "$src"/mods/spec01-*; do
-  [ -f "$mod/main.js" ] || continue
-  mkdir -p "$mod/kit"
-  rm -f "$mod"/kit/*.js
-  cp "$src"/mods/spec01-kit/*.js "$mod/kit/"
-  link "$mod" "$dst/mods/$(basename "$mod")"
-done
+# spec01-panel: the right panel, with mods/spec01-kit's tokens.js and skins.js copied into its kit/.
+panel="$src/mods/spec01-panel"
+if [ -f "$panel/main.js" ]; then
+  mkdir -p "$panel/kit"
+  rm -f "$panel"/kit/*.js
+  cp "$src"/mods/spec01-kit/*.js "$panel/kit/"
+  link "$panel" "$dst/mods/spec01-panel"
+else
+  echo "skip   spec01-panel: no mod at $panel"
+fi
 
 # The lead guard hooks: Claude Code's settings.json, and AGY's and Codex's hooks.json where those CLIs have run. One that is
 # not valid JSON is left alone; the rest of the install goes on and the script exits 1.

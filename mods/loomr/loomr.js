@@ -7,23 +7,23 @@ import { statusMark, alertMark, lightsRoom } from "./top.js";
 import { openMenu, tabItems, renameItem } from "./menu.js";
 import { KEY_ON, resourcesButton } from "./resources.js";
 import { setting } from "./config.js";
-import { pureFor, orchestrators, readMarkers, repeatTags, bare, agentTitle, tabTitle, engineOf, treeRows, sideLayout, squadRows, sessionTitle, shellLike, spaceOpen, pickSpace, descendantCounts, lineSlot, linkedKids, foldTree, foldIcon, mergeQuoteText, LEAD, SIDE_LINE, SIDE_ICON, SIDE_KID_ICON, SIDE_PL, SIDE_FOLD, SIDE_MARK_PL } from "./pure.js";
+import { pureFor, orchestrators, readMarkers, repeatTags, bare, agentTitle, tabTitle, engineOf, treeRows, sideLayout, squadRows, sessionTitle, shellLike, spaceOpen, pickSpace, descendantCounts, lineSlot, linkedKids, foldTree, foldIcon, foldStatus, mergeQuoteText, LEAD, SIDE_LINE, SIDE_ICON, SIDE_KID_ICON, SIDE_PL, SIDE_FOLD, SIDE_MARK_PL } from "./pure.js";
 
 export const SIDE_HEAD_H = 56;
 const KEY_GUARDED = "loomr.guarded";
 // Every marker as "<file name>\t<json>" (pure.js readMarkers).
 const GUARD_SH = 'd="${FEED_FILE:+$(dirname "$FEED_FILE")}"; awk \'FNR == 1 { f = FILENAME; sub(/.*\\//, "", f) } { print f "\\t" $0 }\' "${d:-$HOME/loomr/.state}"/orchestrators/* 2>/dev/null; true';
 
-const NO_MARKS = { at: 0, ids: [], names: {} };
+const NO_MARKS = { at: 0, ids: [], names: {}, cwds: {} };
 let reading = 0;
 // Reads the markers now; an answer that a later read or a rename overtook is dropped.
 function readGuard(g) {
   const turn = ++reading;
-  setShared(KEY_GUARDED, { at: Date.now(), ids: g?.ids ?? [], names: g?.names ?? {} });
+  setShared(KEY_GUARDED, { at: Date.now(), ids: g?.ids ?? [], names: g?.names ?? {}, cwds: g?.cwds ?? {} });
   return exec("sh", ["-c", GUARD_SH], { timeout: 3000 }).then((r) => {
     if (turn !== reading) return;
-    const { ids, names } = readMarkers(r.stdout);
-    setShared(KEY_GUARDED, { at: Date.now(), ids: [...ids], names });
+    const { ids, names, cwds } = readMarkers(r.stdout);
+    setShared(KEY_GUARDED, { at: Date.now(), ids: [...ids], names, cwds });
   }, () => {});
 }
 function guarded() {
@@ -44,12 +44,12 @@ export async function renameLead(id, name) {
   return null;
 }
 
-let memo = { a: null, t: null, g: null, byAddr: new Map(), agentBy: new Map(), orch: new Set(), names: {} };
+let memo = { a: null, t: null, g: null, byAddr: new Map(), agentBy: new Map(), orch: new Set(), names: {}, cwds: {} };
 function frame() {
   const a = agents() ?? [], t = terminals?.() ?? [], g = guarded();
   if (memo.a !== a || memo.t !== t || memo.g !== g) {
     const byAddr = new Map(t.map((k) => [bare(k.address), k]));
-    memo = { a, t, g, byAddr, agentBy: new Map(a.map((x) => [bare(x.address), x])), orch: orchestrators(a, t, new Set(g.ids)), names: g.names ?? {} };
+    memo = { a, t, g, byAddr, agentBy: new Map(a.map((x) => [bare(x.address), x])), orch: orchestrators(a, t, new Set(g.ids)), names: g.names ?? {}, cwds: g.cwds ?? {} };
   }
   return memo;
 }
@@ -59,11 +59,12 @@ const parentOf = (a) => { const p = termOf(a?.address)?.parent; return p ? bare(
 export const pureOn = (address) => address != null && pureFor(frame().orch.has(bare(address)), setting("orchestrator_mode"));
 // The custom name of a Lead (its marker's), or null.
 export const leadName = (a) => (isOrch(a) ? frame().names[bare(a.address)] ?? null : null);
-const agentBase = (a) => leadName(a) ?? agentTitle(a, termOf(a.address), { orchestrator: isOrch(a) });
+const titleOpts = (a) => ({ orchestrator: isOrch(a), cwd: a ? frame().cwds[bare(a.address)] ?? null : null });
+const agentBase = (a) => leadName(a) ?? agentTitle(a, termOf(a.address), titleOpts(a));
 // A tab's lead agent: its Lead, else an agent whose parent is not in the same tab, else the first.
 const leadOf = (tab, l = tabAgents(tab.id)) =>
   l.find(isOrch) ?? l.find((a) => !l.some((b) => bare(b.address) === parentOf(a))) ?? l[0] ?? null;
-const tabBase = (tab, a = leadOf(tab)) => leadName(a) ?? tabTitle(tab, a, termOf(a?.address), { orchestrator: isOrch(a) });
+const tabBase = (tab, a = leadOf(tab)) => leadName(a) ?? tabTitle(tab, a, termOf(a?.address), titleOpts(a));
 // { id: "#n" } for the Leads of one workspace that read the same: one label, and one engine while nobody named them.
 let tagMemo = { f: null, s: null, tags: {} };
 function leadTags() {
@@ -153,6 +154,12 @@ const rowBlocked = (r) => (r.agent?.status ?? r.term?.status) === "blocked"
 // The keys of the blocked rows in `rows`.
 export const blockedKeys = (rows) => new Set(rows.filter(rowBlocked).map((r) => r.key));
 
+// The status a row of sideRows shows: its tab's for a tab row, else its agent's or terminal's own.
+const rowStatus = (r) => (r.lead ? r.tab.status : r.agent?.status ?? r.term?.status) ?? null;
+// A workspace's one status, from all its rows: Leads, sessions and workers, the `ext` ones too. A tab row's agent also
+// speaks for itself, so a tab status that lags behind never hides work.
+export const spaceStatus = (rows) => foldStatus(rows.flatMap((r) => [rowStatus(r), r.agent?.status]));
+
 // Subtrees hidden in the sidebar (row keys), shared by the docked sidebar and its peek window. Default: none.
 export const KEY_FOLDED = "loomr.side.folded";
 const folded = () => new Set(shared(KEY_FOLDED) ?? []);
@@ -218,7 +225,7 @@ export function sideTabs(t, floating = false, space = activeSpace(), rows = side
       .hover((s) => s.bg(on ? t.selected : t.hover).text_color(t.foreground))
       .on_mouse_down("left", stop).on_click((e, cx) => { if (writing) return; if (orch && names && e?.click_count === 2) rename(cx); else open(); })
       .on_mouse_down("right", (e, cx) => { cx.stop_propagation(); openMenu(menu(), floating && e?.position ? { x: e.position.x, y: e.position.y } : "pointer"); })
-      .child(markCol(id, g, statusMark(lead ? tab.status : a?.status ?? r.term?.status ?? null, t)))
+      .child(markCol(id, g, statusMark(rowStatus(r), t)))
       .when(r.count > 0, (el) => el.child(div().absolute().left(SIDE_PL).top((g.h - SIDE_FOLD) / 2)
         .child(foldButton(t, `${id}-fold`, !r.collapsed, r.collapsed ? "Show workers" : "Hide workers", () => toggleFold(r.key)))))
       .child(writing ? names.field(t) : h_flex().flex_1().min_w(0).gap(6).items_center()
@@ -227,7 +234,7 @@ export function sideTabs(t, floating = false, space = activeSpace(), rows = side
         .when(Boolean(engine), (el) => el.child(div().flex_none().text_size(11).text_color(t.muted).child(engine)))
         .when(Boolean(tag), (el) => el.child(div().id(`side-tag-${r.key}`).flex_none().text_size(11).text_color(t.muted).child(tag))))
       .when(Boolean(alert), (el) => el.child(alert))
-      .when(r.count > 0, (el) => el.child(div().id(`${id}-count`).flex_none().text_size(11).text_color(t.dim).child(String(r.count))));
+      .when(r.count > 0, (el) => el.child(div().id(`${id}-count`).flex_none().text_size(12).text_color(t.muted).child(String(r.count))));
   };
   return v_flex().id(here ? "side-tabs" : `side-tabs-${space.id}`).pl(8).pt(2).pb(6).gap(SIDE_LINE.bridge)
     .children(all.length ? shown.map((r, i) => row(r, layout[i])) : [div().pl(SIDE_MARK_PL).pr(12).h(26).flex().items_center().text_size(12.5).text_color(t.muted).child("No tabs in this space")]);

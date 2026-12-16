@@ -1,6 +1,6 @@
 // Interrupt-free delivery: a notice (evidence, a human's answer, a worker's blocked) for a lead that is mid-turn
-// (hc status "working") waits in a queue beside the feed log; serve flushes it once that terminal goes idle (or the
-// oldest item waited maxWaitMs), merged into one line per terminal. A terminal that is gone drops its queue, and so does
+// (hc status "working") waits in a queue beside the feed log; serve flushes it once that terminal is free (see `holds`,
+// or the oldest item waited maxWaitMs), merged into one line per terminal. A terminal that is gone drops its queue, and so does
 // a notice that is moot by flush time (see `moot`): it would only wake the lead.
 import { appendFileSync, existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -74,6 +74,10 @@ export async function feedThreads(file) {
   } catch { return new Map(); }
 }
 
+// A terminal that takes no notice now: mid-turn ("working"), or asking a question or a permission ("blocked", where hc
+// refuses text and a line typed in would land in that dialog).
+export const holds = (status) => status === "working" || status === "blocked";
+
 // Nothing left to act on: the thread is retired, its evidence is verified, or its question is already answered.
 // A human's answer on a verified thread still stands.
 const moot = (t, kind = "evidence") => Boolean(t && (t.retired || (kind === "evidence" && t.verified) || (kind === "blocked" && !t.blocked_kind)));
@@ -99,7 +103,7 @@ export async function flushNotifyQueue({ file, env = process.env, exec, now = Da
       const live = lives.get(runtime);
       if (!live.has(to)) { dropped += group.length; continue; }
       const oldest = Math.min(...group.map((i) => Date.parse(i.ts) || now));
-      if (live.get(to) === "working" && now - oldest < maxWaitMs) { keep.push(...group); continue; }
+      if (holds(live.get(to)) && now - oldest < maxWaitMs) { keep.push(...group); continue; }
       if ((await rt.send(to, formatMergedNotification(group))).ok) sent += group.length; else keep.push(...group);
     } catch { keep.push(...group); }
   }

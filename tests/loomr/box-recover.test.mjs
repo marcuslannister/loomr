@@ -113,11 +113,23 @@ test("a box that stays full ends after a few rounds with the way to the terminal
   assert.equal(r.state, "sent");
 });
 
-test("an agent that asks something gets no keys: they would answer its dialog", async () => {
-  const { r, press } = await failed();
+test("an agent that asks something gets no keys and no send: they would answer its dialog, and hc refuses the text", async () => {
+  const { r, at, press } = await failed();
   fake.agents = [agent(ADDR, "blocked")]; acts.length = 0;
   await press("clear");
-  assert.deepEqual(acts, ["send"]);
+  assert.deepEqual(acts, []);
+  assert.deepEqual([r.state, r.code, r.note], ["failed", "agent_asks", BOX_ASKS]);
+  assert.equal(textOf(at("state")), `${BOX_ASKS} Retry Open terminal ×`, "answer first, then Retry");
+});
+
+test("the agent starts asking between the clearing rounds: the next round types no key", async () => {
+  box.lines = 30;
+  const { r, press } = await failed();
+  acts.length = 0;
+  const real = fake.exec;
+  fake.exec = (cmd, args) => { const out = real(cmd, args); if (cmd === "hc") fake.agents = [agent(ADDR, "blocked")]; return out; };
+  await press("clear");
+  assert.deepEqual(acts, ["send", "keys", "send"]);
   assert.deepEqual([r.state, r.note], ["failed", BOX_ASKS]);
 });
 

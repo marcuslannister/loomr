@@ -1,11 +1,12 @@
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onSettled, untrack } from "solid-js";
-import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, CircleAlert, ImagePlus, MessagesSquare, Quote, RotateCw, SquarePen, X } from "./icons.jsx";
+import { ArrowDown, ArrowUp, Check, ChevronLeft, ChevronRight, CircleAlert, ImagePlus, MessagesSquare, Quote, RotateCw, SquarePen, X } from "./icons.jsx";
 import { Button, Dialog, Modal, ScrollArea, Select, cn } from "./ui.jsx";
 import { Markdown } from "./bits.jsx";
 import { ChatPending } from "./work.jsx";
 import { mergeQuoteText } from "../../mods/loomr-flockbook/pure.js";
-import { ATTACH_MAX, PICS_SHOWN, attachError, bareName, chatMode, imageCount, imagesLabel, orchAgent, orchKind, orchNames, orchNote, orchStale, picsOf, quietDetail, quietText, sharedKind, withPending, withoutPaths } from "./orch.js";
+import { ATTACH_MAX, PICS_SHOWN, attachError, bareName, chatMode, composing, imageCount, imagesLabel, orchAgent, orchKind, orchNames, orchNote, orchStale, picsOf, quietDetail, quietText, sharedKind, withPending, withoutPaths } from "./orch.js";
 import { uploadImage } from "./data.js";
+import { answeredAt, answersFor, cardRowId, draftFor, isCardRow, isPending, permLine, pickIn, questionSummary, rowRequest, rowState } from "./leadcard.js";
 import { createScroller } from "./scroll.js";
 import { formatQuotePayload, hhmm, messageQuote, selectionQuote } from "./quote.js";
 
@@ -148,7 +149,7 @@ export function Composer(props) {
             data-composer title="Enter to send · Shift+Enter for newline"
             onInput={(e) => setText(e.currentTarget.value)}
             onPaste={(e) => { if (!props.attach) return; const imgs = pickImages(e.clipboardData?.files?.length ? e.clipboardData.files : e.clipboardData?.items); if (imgs.length) { e.preventDefault(); addFiles(imgs); } }}
-            onKeyDown={(e) => { if (e.key === "Escape" && props.anchor && !text()) { e.preventDefault(); props.onAnchor?.(null); return; } if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); } }}
+            onKeyDown={(e) => { if (e.key === "Escape" && props.anchor && !text()) { e.preventDefault(); props.onAnchor?.(null); return; } if (e.key === "Enter" && !e.shiftKey && !composing(e)) { e.preventDefault(); submit(); } }}
             class="block max-h-[8.25rem] min-h-8 w-full resize-none overflow-y-hidden bg-transparent px-1.5 py-[5px] text-[14px] leading-[22px] text-ink outline-none transition-[height] duration-150 ease-out placeholder:text-ink-3 disabled:cursor-not-allowed max-lg:text-[15px] motion-reduce:transition-none" />
           <button type="submit" disabled={!canSend()} aria-label="Send"
             class="flex size-[30px] shrink-0 cursor-pointer items-center justify-center rounded-full bg-sheet text-ink shadow-[var(--shadow-chip)] transition-[background-color,color,box-shadow,opacity] hover:bg-fill-2 disabled:cursor-default disabled:bg-transparent disabled:text-ink-4 disabled:shadow-none max-lg:size-9"><ArrowUp class="size-4" /></button>
@@ -240,7 +241,8 @@ function Quiet(props) {
 
 // The human's turn: its pictures right-aligned above the bubble (no bubble for a pictures-only send); the paths of
 // uploaded pictures it names are left out of the text, they show as the pictures. A send still on its way shows at once,
-// faded; one that failed stays, with Retry and ×.
+// faded; one that failed stays, with Retry and ×: "Not delivered" when the server said so, "Not confirmed" when the feed never
+// echoed it (it may be in the agent's box).
 function Human(props) {
   const shown = createMemo(() => {
     const pics = props.row ? picsOf(props.row) : [];
@@ -256,7 +258,7 @@ function Human(props) {
       </Show>
       <Show when={props.failed}>
         <div data-send-failed role="alert" class="flex max-w-[82%] min-w-0 items-center gap-1.5 text-[12px] text-ink-2">
-          <span class="dot red" /><span class="min-w-0 truncate" title={props.error}>Not delivered{props.error ? " · " + props.error : ""}</span>
+          <span class="dot red" /><span class="min-w-0 truncate" title={props.error}>{props.unconfirmed ? "Not confirmed" : "Not delivered"}{props.error ? " · " + props.error : ""}</span>
           <button type="button" data-retry onClick={() => props.onRetry?.()} class="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-full bg-soft px-2 font-[560] text-ink transition-colors hover:bg-soft-2 max-lg:h-8"><RotateCw class="size-3" />Retry</button>
           <button type="button" aria-label="Discard message" onClick={() => props.onDiscard?.()} class="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full text-dim transition-colors hover:bg-muted hover:text-foreground max-lg:size-8"><X class="size-3" /></button>
         </div>
@@ -266,13 +268,175 @@ function Human(props) {
   );
 }
 
+// ── The Lead's card ───────────────────────────────────────────────────────────────────────────────────────────────
+// What the live lead waits for, drawn where its call sits in the conversation: a question (one at a time, picks, an own
+// answer, Back / Next / Send answer) or an approval (Allow once / Deny), in the Inbox card's grammar. Without the helper's
+// card yet, a pending question shows read-only; once answered here it says so until the agent moves on. Every outcome the
+// helper reports that is not "sent" stays on the card as a note.
+const MULTI_BOX = "radio rounded-[4px]!";
+function LeadCard(props) {
+  const orch = props.orch, c = () => props.card ?? null, q = () => c()?.question ?? props.row?.question ?? { questions: [] };
+  const request = createMemo(() => c()?.request ?? rowRequest(props.row) ?? "");
+  const qs = () => q().questions ?? [], count = () => qs().length;
+  const [picks, setPicks] = createSignal({}), [others, setOthers] = createSignal({}), [step, setStep] = createSignal(0);
+  // A new request is a new question: the picks typed for the last one go. (Effects here run on every read of the card.)
+  let shown = request();
+  createEffect(request, (rq) => { if (rq === shown) return; shown = rq; setPicks({}); setOthers({}); setStep(0); });
+  const at = () => Math.min(step(), Math.max(0, count() - 1));
+  const live = () => c()?.kind === "question";
+  const sent = () => Boolean(orch.cardSent[request()]) || c()?.answered === true;
+  const off = () => !live() || orch.cardBusy || sent();
+  const ready = () => live() && !c().blocked && !(c().unread > 0) && Boolean(answersFor(q(), picks(), others()));
+  const last = () => at() >= count() - 1;
+  createEffect(() => [live() ? request() : "", live() ? draftFor(q(), picks(), others()) : null], ([req, d]) => { if (req) orch.setDraft(req, d); });
+  const pick = (qi, oi) => {
+    if (off()) return;
+    const next = pickIn(q(), picks(), qi, oi);
+    setPicks(next);
+    if (!qs()[qi]?.multi && next[qi]?.length && qi < count() - 1) setStep(qi + 1);
+  };
+  const submit = () => { const a = answersFor(q(), picks(), others()); if (a && ready() && !orch.cardBusy) orch.answerCard(a); };
+  const enter = (e) => {
+    if (e.key !== "Enter" || e.shiftKey || composing(e)) return;
+    e.preventDefault();
+    if (!last()) { if (answeredAt(picks(), others(), at())) setStep(at() + 1); } else submit();
+  };
+  const kick = (label, extra) => (
+    <div class="kick"><span class="dot red" /><b>{label}</b><Show when={extra}><span class="sep">·</span><span class="min-w-0 truncate">{extra}</span></Show></div>
+  );
+  const note = () => orch.cardNote || (!c() && orch.cardRead && orch.cardError ? "Could not read the card · " + orch.cardError : "");
+  const Note = () => (
+    <Show when={note()}>
+      <div data-lead-note role="alert" class="mt-2 flex min-w-0 items-start gap-2 text-[12.5px] leading-[1.55] text-ink-2"><span class="dot red mt-[6px]" /><span class="min-w-0 break-words [overflow-wrap:anywhere]">{note()}</span></div>
+    </Show>
+  );
+  return (
+    <Switch>
+      <Match when={c()?.kind === "approval"}>
+        <article data-lead-card="approval" data-request={request()} class="card animate-in fade-in-0 duration-200">
+          {kick("Approval", c().tool && c().title !== c().tool ? c().tool : null)}
+          <h3 class="card-title">{c().title || (c().tool ? c().tool + " wants to run" : "Approval needed")}</h3>
+          <Show when={c().command}>
+            <pre data-lead-command class="mt-2.5 max-h-40 min-w-0 overflow-auto rounded-[10px] bg-fill px-3 py-2 font-mono text-[12px] leading-[1.6] whitespace-pre-wrap break-all text-ink">{c().command}</pre>
+          </Show>
+          <div class="mt-3 mb-1 flex min-w-0 flex-wrap items-center gap-2">
+            <Show when={sent()}><span data-lead-sent class="min-w-0 text-[12.5px] text-ink-3">Answer sent. Waiting for the agent.</span></Show>
+            <div class="ml-auto flex shrink-0 items-center gap-2">
+              <button type="button" data-lead-deny class="btn-soft h-8! px-3.5! disabled:pointer-events-none disabled:opacity-45" disabled={orch.cardBusy || sent()} onClick={() => orch.approveCard(false)}>Deny</button>
+              <button type="button" data-lead-allow class="confirm ml-0!" disabled={orch.cardBusy || sent()} onClick={() => orch.approveCard(true)}>{orch.cardBusy ? "Sending…" : "Allow once"}</button>
+            </div>
+          </div>
+          <Note />
+        </article>
+      </Match>
+      <Match when={count() > 0 || Boolean(c())}>
+        <article data-lead-card="question" data-request={request()} data-live={live() ? "true" : undefined} class="card animate-in fade-in-0 duration-200">
+          {kick("Needs input", count() > 1 ? "Question " + (at() + 1) + " of " + count() + (c()?.unread > 0 ? " · " + c().unread + " more" : "") : null)}
+          <Show when={count() > 1}>
+            <div class="absolute top-[18px] right-5 flex items-center gap-1.5">
+              <For each={qs()}>{(_x, i) => (
+                <button type="button" data-lead-dot={i()} aria-label={"Question " + (i() + 1)} aria-current={i() === at() ? "step" : undefined} onClick={() => setStep(i())}
+                  class={cn("size-[7px] cursor-pointer rounded-full transition-colors after:absolute after:-inset-1", i() === at() ? "bg-ink" : answeredAt(picks(), others(), i()) ? "bg-ink-3" : "bg-ink-4/60")} />
+              )}</For>
+            </div>
+          </Show>
+          <Show when={qs()[at()]} fallback={<h3 class="card-title">{c() ? "The agent waits in the terminal" : "The agent asks"}</h3>}>{(qq) => (
+            <>
+              <Show when={qq().header}><div class="mt-0.5 text-[12px] font-[560] text-ink-3">{qq().header}</div></Show>
+              <h3 data-lead-question class="card-title">{qq().text || "(no question text)"}</h3>
+              <div data-lead-options role={qq().multi ? "group" : "radiogroup"} aria-label="Options" class="opts mt-2!">
+                <For each={qq().options ?? []}>{(o, oi) => {
+                  const on = () => (picks()[at()] ?? []).includes(oi()) && (Boolean(qq().multi) || q().agent !== "claude" || !String(others()[at()] ?? "").trim());
+                  return (
+                    <button type="button" role={qq().multi ? "checkbox" : "radio"} aria-checked={on() ? "true" : "false"} data-lead-option={at() + "-" + oi()} disabled={off()}
+                      onClick={() => pick(at(), oi())} class="opt">
+                      <span class={qq().multi ? MULTI_BOX : "radio"} aria-hidden="true" />
+                      <span class="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <span class="opt-text"><span class="opt-lbl">{o.label || "Option " + (oi() + 1)}</span><Show when={o.recommended}><span class="opt-tag">Recommended</span></Show></span>
+                        <Show when={o.detail}><span class="text-[12px] leading-[1.5] text-ink-3">{o.detail}</span></Show>
+                      </span>
+                    </button>
+                  );
+                }}</For>
+              </div>
+              <Show when={live() && !sent()}>
+                <div class="reply mt-1!">
+                  <input data-lead-other value={others()[at()] ?? ""} placeholder="Or type your own answer" aria-label="Your own answer" enterkeyhint={last() ? "send" : "next"} disabled={off()}
+                    onInput={(e) => setOthers((o) => ({ ...o, [at()]: e.currentTarget.value }))} onKeyDown={enter} />
+                </div>
+              </Show>
+            </>
+          )}</Show>
+          <Show when={live() && c().blocked && !(c().unread > 0)}>
+            <div data-lead-blocked class="mt-2 min-w-0 text-[12.5px] leading-[1.55] break-words text-ink-2">{c().blocked}</div>
+          </Show>
+          <div class="mt-2.5 mb-1 flex min-h-8 min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+            <Switch fallback={<span class="min-w-0 text-[12.5px] text-ink-3">{orch.cardRead || orch.cardError ? "Answer in the agent's terminal." : "Reading the picker…"}</span>}>
+              <Match when={sent()}><span data-lead-sent class="min-w-0 text-[12.5px] text-ink-3">Answer sent. Waiting for the agent.</span></Match>
+              <Match when={live() && c().unread > 0}>
+                <span class="min-w-0 text-[12.5px] text-ink-3">{c().unread} more question{c().unread === 1 ? " follows" : "s follow"}. Read them all, then answer here.</span>
+                <button type="button" data-lead-all class="confirm" disabled={orch.cardBusy} onClick={() => orch.showAll()}>{orch.cardBusy ? "Reading…" : "Show all " + (count() + c().unread)}</button>
+              </Match>
+              <Match when={live()}>
+                <div class="ml-auto flex shrink-0 items-center gap-2">
+                  <Show when={at() > 0}><button type="button" data-lead-back class="btn-soft h-8! px-3.5!" onClick={() => setStep(at() - 1)}>Back</button></Show>
+                  <Show when={last()} fallback={<button type="button" data-lead-next class="confirm ml-0!" disabled={!answeredAt(picks(), others(), at())} onClick={() => setStep(at() + 1)}>Next</button>}>
+                    <button type="button" data-lead-send class="confirm ml-0!" disabled={!ready() || orch.cardBusy} onClick={submit}>{orch.cardBusy ? "Sending…" : "Send answer"}</button>
+                  </Show>
+                </div>
+              </Match>
+            </Switch>
+          </div>
+          <Note />
+        </article>
+      </Match>
+      <Match when={note()}>
+        <article data-lead-card="note" class="card">{kick("Needs input")}<h3 class="card-title">The agent waits in the terminal</h3><Note /></article>
+      </Match>
+    </Switch>
+  );
+}
+
+// A question or perm row of the lead's log: pending, the card (above); settled, one compact read-only line or two.
+function CardRow(props) {
+  const r = () => props.r, pending = () => isPending(r());
+  const sent = () => Boolean(props.orch.cardSent[rowRequest(r())]);
+  return (
+    <Switch>
+      <Match when={pending() && Boolean(props.card || (r().k === "question" && !sent()))}>
+        <div data-row={r().k} data-state="pending" class="min-w-0"><LeadCard orch={props.orch} card={props.card} row={r()} /></div>
+      </Match>
+      <Match when={pending()}>
+        <div data-row={r().k} data-state={sent() ? "sent" : "pending"} class="flex min-w-0 items-center gap-2 text-[12.5px] text-ink-3">
+          <span class={cn("dot", sent() ? "" : "green pulse")} /><span class="min-w-0 truncate">{sent() ? "Answer sent · waiting for the agent" : "Running · " + permLine(r()).title}</span>
+        </div>
+      </Match>
+      <Match when={r().k === "question"}>
+        <div data-row="question" data-state={rowState(r()) ?? "settled"} class="flex min-w-0 items-start gap-2 text-[12.5px] leading-[1.55] text-ink-3">
+          <Check class="mt-[3px] size-3.5 shrink-0 text-ink-4" />
+          <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+            <For each={questionSummary(r())}>{(x) => (
+              <div data-answered class="min-w-0 break-words [overflow-wrap:anywhere]"><span>{x.text}</span> <span class="text-ink-4">→</span> <span class="font-[560] text-ink-2">{x.answer || "—"}</span></div>
+            )}</For>
+          </div>
+        </div>
+      </Match>
+      <Match when={true}>
+        <div data-row="perm" data-state={rowState(r()) ?? "settled"} class="flex min-w-0 items-center gap-2 text-[12.5px] text-ink-3" title={permLine(r()).command || undefined}>
+          <Check class="size-3.5 shrink-0 text-ink-4" /><span class="min-w-0 truncate">{permLine(r()).title}<Show when={permLine(r()).command}><span class="font-mono text-[11.5px] text-ink-4"> · {permLine(r()).command}</span></Show></span>
+        </div>
+      </Match>
+    </Switch>
+  );
+}
+
 // One modfeed row of the live lead, folded like the Flockbook Lead mode.
 function OrchRow(props) {
   const r = () => props.r;
   return (
     <Switch fallback={<Show when={r().text}><div data-row={r().k} class="text-[12px] text-ink-3 break-words">{r().text}</div></Show>}>
       <Match when={r().k === "user"}>
-        <Human text={r().text} pending={r().pending} failed={r().failed} error={r().error} row={r()} onOpen={props.onOpen} qid={r().id}
+        <Human text={r().text} pending={r().pending} failed={r().failed} unconfirmed={r().unconfirmed} error={r().error} row={r()} onOpen={props.onOpen} qid={r().id}
           onQuote={(shown) => props.onQuote(messageQuote(shown, r().ts, imageCount(r())))} onRetry={() => props.onRetry(r().id)} onDiscard={() => props.onDiscard(r().id)} />
       </Match>
       <Match when={r().k === "assistant"}>
@@ -281,6 +445,7 @@ function OrchRow(props) {
       <Match when={r().k === "quiet"}><Quiet q={r()} onOpen={props.onOpen} /></Match>
       <Match when={r().k === "footer"}><div data-row="footer" class="-mt-5 text-[12px] tabular-nums text-ink-3">{r().text}</div></Match>
       <Match when={r().k === "tools" || r().k === "tool" || r().k === "tool_group"}><RowPics row={r()} onOpen={props.onOpen} small class="min-w-0" /></Match>
+      <Match when={isCardRow(r())}><CardRow r={r()} orch={props.orch} card={props.card} /></Match>
     </Switch>
   );
 }
@@ -335,6 +500,9 @@ export function Chat(props) {
   });
   const names = createMemo(() => [...new Set([...props.repos.map((r) => r.repo), chat.repo].filter(Boolean))]);
   const rows = createMemo(() => (herdr() ? withPending(orch.rows, orch.pending) : []));
+  // The row the lead's card is drawn in; with none, the card (or its note) stands under the conversation.
+  const cardRow = createMemo(() => cardRowId(rows(), orch.card));
+  const cardHost = createMemo(() => cardRow() ?? (orch.card ? null : rows().filter((r) => r.k === "question" && isPending(r)).at(-1)?.id ?? null));
   const stale = () => herdr() && orchStale(orch, rows().length);
   const link = createMemo(() => (stale() ? ORCH_STALE : herdr() ? ORCH_LINK[orch.status] ?? ORCH_LINK.idle : mode() === "loading" ? LINK.connecting : chat.waiting ? ["green pulse", "Thinking"] : LINK[chat.link] ?? LINK.idle));
   const note = () => (herdr() ? orchNote(orch, rows().length) : mode() === "local" ? chat.note : "");
@@ -434,7 +602,8 @@ export function Chat(props) {
                   <Hello title={<>{orchKind(orch.live)} <Show when={orch.live?.custom_name} fallback={<>· <span class="font-mono">{orchAgent(orch.live?.agent)}</span></>}>{(n) => n()}</Show></>} hint={(plain() ? "A session" : "The Lead") + " live in Herdr. Same conversation as on the desk; what you send goes straight to it."} />
                 </Show>
                 <Show when={!rows().length && !orch.fed && !orch.error}><div class="flex h-24 items-center justify-center text-xs text-dim">Reading {orchKind(orch.live)}…</div></Show>
-                <For each={rows()} keyed={(r) => r.id}>{(r) => <OrchRow r={r()} onOpen={openPics} onQuote={cite} onRetry={(id) => { scroller.toBottom(); orch.retry(id); }} onDiscard={(id) => orch.discard(id)} />}</For>
+                <For each={rows()} keyed={(r) => r.id}>{(r) => <OrchRow r={r()} orch={orch} card={cardRow() === r().id ? orch.card : null} onOpen={openPics} onQuote={cite} onRetry={(id) => { scroller.toBottom(); orch.retry(id); }} onDiscard={(id) => orch.discard(id)} />}</For>
+                <Show when={!cardHost() && (orch.card || orch.cardNote)}><div data-lead-standalone class="min-w-0"><LeadCard orch={orch} card={orch.card} /></div></Show>
               </Match>
               <Match when={mode() === "loading"}><div class="flex h-24 items-center justify-center text-xs text-dim">Looking for a live lead…</div></Match>
             </Switch>

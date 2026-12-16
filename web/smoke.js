@@ -1,10 +1,10 @@
 // Headless smoke & geometric regression suite of the built page against a seeded throwaway feed:
-// renders the Inbox | Threads workbench (Chat | Inbox | Threads on a phone, no OKR tab), streams a chat turn, peeks a terminal,
+// renders the Inbox | Threads workbench (Chat | Inbox | Threads on a phone), streams a chat turn, peeks a terminal,
 // answers blocked cards (including long-copy options), snoozes 1d/3d with auto-rebound, quotes a thread into the Lead composer,
 // filters Threads by search, quotes a message inline (hover Quote / selection pill → "Re" chip → a minimal Re [HH:MM] "anchor" — text send),
 // asserts zero horizontal overflow / zero right-edge clipping / zero bounding-box overlap at 1440px, 1280px, 1080px, 1040px, 390px, 375px, 360px and 320px,
 // the Chat bar: no project picker on a phone or beside an open rail, no bar at all over a phone's lone session,
-// card footers whole inside their cards, and paper-and-ink only (no blue anywhere; a tiny red / green status dot is the one hue),
+// card footers whole inside their cards, and paper-and-ink only (no blue anywhere; a tiny red / green / amber status dot is the one hue),
 // sticks the chat to the bottom only while the reader is there (a ↓ pill otherwise; each capsule and tab keeps its scroll),
 // grows the composer to ~5 lines then scrolls inside, shows a send at once (a failed one keeps an inline Retry),
 // opens light-first (neutral paper canvas, white sheet) even under a dark system, toggles light/dark themes, and fails on any console error or page error. Screenshots land in argv[2] (default /tmp/loomr-web-deliv-shots).
@@ -19,7 +19,7 @@
 // load through the /api/orch/pic allowlist and open a lightbox; the composer uploads (picker, paste, drop) into a throwaway
 // HERDR_HOME paste folder and sends image-only and text+image messages as Herdr's withFiles text.
 // Uses Playwright's cached chrome-headless-shell (never the user's Chrome, so no keychain prompt); CHROME_PATH overrides.
-import { copyFileSync, mkdtempSync, mkdirSync, writeFileSync, readdirSync, existsSync } from "node:fs";
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, renameSync, writeFileSync, readdirSync, existsSync } from "node:fs";
 import { deflateSync } from "node:zlib";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
@@ -29,9 +29,33 @@ import { serve } from "../cli/serve.js";
 import { chatHub, spawnAgent } from "../cli/chat.js";
 import { setRole } from "../cli/guard.js";
 import { hhmm } from "./src/quote.js";
+import { PENDING_TTL_MS } from "./src/orch.js";
 
 const out = process.argv[2] ?? "/tmp/loomr-web-deliv-shots";
 mkdirSync(out, { recursive: true });
+
+// Every scene runs at once, in a process with a feed, servers and a browser of its own. LOOMR_SMOKE_SCENE=<name> runs one alone.
+const SCENES = ["desk", "scroll", "worker", "lead", "rename", "inbox", "threads", "sizes", "phone", "phoneBar", "offline", "deckPhone", "deck", "deckConfirm", "cards", "sends"];
+const only = process.env.LOOMR_SMOKE_SCENE;
+const report = (checks) => {
+  const failed = checks.filter(([, ok]) => !ok).length;
+  console.log((failed ? failed + " of " + checks.length + " checks failed" : checks.length + "/" + checks.length + " checks passed") + " · screenshots in " + out);
+  process.exit(failed ? 1 : 0);
+};
+if (!only) {
+  const runs = await Promise.all(SCENES.map(async (scene) => {
+    const p = Bun.spawn([process.execPath, import.meta.path, out], { env: { ...process.env, LOOMR_SMOKE_SCENE: scene }, stdout: "pipe", stderr: "inherit" });
+    const [text, code] = await Promise.all([new Response(p.stdout).text(), p.exited]);
+    const checks = [...text.matchAll(/^(PASS|FAIL) (.*)$/gm)].map(([, verdict, name]) => [name, verdict === "PASS"]);
+    // A scene that died says so: its own last line must count the checks it printed.
+    if (!/^\d+( of |\/)\d+ checks /m.test(text) || (code !== 0) !== checks.some(([, ok]) => !ok)) checks.push(["scene " + scene + " ended early (exit " + code + ")", false]);
+    return checks;
+  }));
+  const quiet = (name) => name.startsWith("0 console errors"), all = runs.flat(), loud = all.filter(([name, ok]) => quiet(name) && !ok);
+  const checks = [...all.filter(([name]) => !quiet(name)), ...(loud.length ? loud : [["0 console errors and 0 page errors", true]])];
+  for (const [name, ok] of checks) console.log((ok ? "PASS " : "FAIL ") + name);
+  report(checks);
+}
 const dir = mkdtempSync(join(tmpdir(), "loomr-web-feed-"));
 const file = join(dir, "feed-v2.jsonl");
 const env = { FEED_FILE: file, FEED_AUTHOR: "orch", FEED_TERMINAL: "t1", FEED_LIVE: "t6,t7,t9" };
@@ -70,7 +94,7 @@ const HC = { terminals: [
 ] };
 // The live orchestrators' structured conversations, as flockbook-modfeed would stream them; hc send to one appends the turn
 // and its answer, like the real orchestrator replying in Herdr. t4 (beta) is live but unknown to modfeed: an error row.
-const O_WEB = "## O-WEB 进展\n\n- **WEB-UI** LIVE @t9：四格已接上，正在调暗色边框\n- **WEB-DIST** 待你拍板：产物是否入库（推荐提交 `web/dist/index.html`）\n- **WEB-API** ✓ 已验证\n- **WEB-PATH** 改在 `/Users/me/alpha-web-ui/web/src/components/OrchestratorCapsuleStrip.jsx`，见 https://example.com/loomr/very/long/path/that/never/breaks/anywhere\n\n```sh\nloomr okr --repo alpha\n```\n\n详见 [预览](https://example.com/loomr)。";
+const O_WEB = "## O-WEB 进展\n\n- **WEB-UI** LIVE @t9：四格已接上，正在调暗色边框\n- **WEB-DIST** 待你拍板：产物是否入库（推荐提交 `web/dist/index.html`）\n- **WEB-API** ✓ 已验证\n- **WEB-PATH** 改在 `/Users/me/alpha-web-ui/web/src/components/OrchestratorCapsuleStrip.jsx`，见 https://example.com/loomr/very/long/path/that/never/breaks/anywhere\n\n```sh\nloomr brief --repo alpha\n```\n\n详见 [预览](https://example.com/loomr)。";
 // modfeed rows carry epoch-ms ts: a0's and a1's give the whole-message Quote its [HH:MM].
 const A0_TS = new Date(2026, 11, 11, 16, 21, 40).getTime(), A1_TS = new Date(2026, 11, 11, 16, 22, 5).getTime();
 const ORCH_ROWS = {
@@ -136,15 +160,15 @@ const feed = async (args, input = "", as = {}, runExec = exec) => {
 };
 const worker = (t) => ({ FEED_AUTHOR: "worker:" + t, FEED_TERMINAL: t });
 
-await feed(["post", "--repo", "alpha", "--okr", "--thread", "O-WEB", "--title", "把 Loomr Web 工作台做到产品级质感（信息架构瘦身、零溢出与暗亮色一致精致）", "--body", "React 19 + Vite + Tailwind v4 + shadcn/ReUI"]);
-// Five older deliverables with links, so Recent holds 7 rows: 5 shown, then Show more.
+await feed(["post", "--repo", "alpha", "--thread", "O-WEB", "--title", "把 Loomr Web 工作台做到产品级质感（信息架构瘦身、零溢出与暗亮色一致精致）", "--body", "React 19 + Vite + Tailwind v4 + shadcn/ReUI"]);
+// Five deliverables a worker handed in days ago (backdated below), so Unverified shows its 5 fresh rows, then +5 older.
 for (let i = 1; i <= 5; i++) {
   await feed(["post", "--repo", "alpha", "--thread", "DELIV-" + i, "--title", "交付物分组回归样本 " + i]);
   await feed(["reply", "DELIV-" + i, "--kind", "evidence", "--cmd", "bun run build", "--exit", "0", "--head", "d" + i + "0000000000", "--summary", "样本成果 " + i, "--url", "https://example.com/loomr/deliv-" + i, "-"], "样本 " + i, worker("t3"));
 }
-await feed(["post", "--repo", "alpha", "--parent", "O-WEB", "--thread", "WEB-UI", "--title", "React + Vite 重做工作台：统一顶栏与三栏节奏、消除重复项目选择器", "--body", "-"], "用 **React 19 + Vite** 重做工作台：\n\n- 对话、待决、OKR、动态四格\n- 单文件产物内联进 `loomr serve`");
+await feed(["post", "--repo", "alpha", "--parent", "O-WEB", "--thread", "WEB-UI", "--title", "React + Vite 重做工作台：统一顶栏与三栏节奏、消除重复项目选择器", "--body", "-"], "用 **React 19 + Vite** 重做工作台：\n\n- 对话、待决、动态三格\n- 单文件产物内联进 `loomr serve`");
 await feed(["dispatch", "WEB-UI", "--worker", "claude-web-ui", "--terminal", "t9", "--accept", "照完成标准贴证据"]);
-await feed(["reply", "WEB-UI", "--kind", "progress", "-"], "对话、待决、OKR、动态四格已接上 **/api/state**，正在调暗色边框。", worker("t9"));
+await feed(["reply", "WEB-UI", "--kind", "progress", "-"], "对话、待决、动态三格已接上 **/api/state**，正在调暗色边框。", worker("t9"));
 await feed(["reply", "WEB-UI", "--kind", "decision", "--role", "orchestrator", "-"], "暗色边框统一用 `border` token，不再手写 zinc 色值。");
 await feed(["reply", "WEB-UI", "--kind", "evidence", "--cmd", "bun run build", "--exit", "0", "--head", "e29d7630c0ffee", "--summary", "桌面暗色截图与长标题验收阶段成果预览页", "--url", "https://example.com/loomr/desktop-dark.png", "-"], "产物 720KB 单文件", worker("t9"));
 // A worker stuck on a terminal trust/permission prompt: hc says t6 is blocked, so Active badges it a loud Blocked.
@@ -171,12 +195,19 @@ await feed(["post", "--repo", "alpha", "--thread", "WEB-HIST", "--title", "前�
 await feed(["reply", "WEB-HIST", "--kind", "progress", "-"], "排查历史唯一锚点 Safari 封面黑屏问题", worker("t9"));
 for (let i = 1; i <= 11; i++) await feed(["reply", "WEB-HIST", "--kind", "progress", "-"], `常规阶段进展 ${i}`, worker("t9"));
 await feed(["reply", "WEB-HIST", "--kind", "evidence", "--cmd", "bun test tests/panel.test.mjs", "--exit", "0", "--head", "f00ba4123456", "--summary", "前十明星候选页做完了，动态批加载全绿", "--url", "https://example.com/loomr/stars-preview", "-"], "前十明星候选页做完了，已过回归", worker("t9"));
+// Age DELIV-1..5 by five days: an old unverified thread waits behind Unverified's "+N older" row.
+{
+  const aged = (iso) => new Date(Date.parse(iso) - 5 * 86400e3).toISOString();
+  // A fresh file (new inode), so the feed's read cache cannot serve the pre-edit events.
+  writeFileSync(file + ".aged", readFileSync(file, "utf8").split("\n").map((l) => { if (!l) return l; const e = JSON.parse(l); return /^DELIV-/.test(e.thread ?? "") ? JSON.stringify({ ...e, ts: aged(e.ts) }) : l; }).join("\n"));
+  renameSync(file + ".aged", file);
+}
 
 mkdirSync(join(dir, "chat"), { recursive: true });
 const ts = (m) => new Date(Date.now() - m * 60000).toISOString();
 writeFileSync(join(dir, "chat", "alpha.jsonl"), [
   { ts: ts(9), role: "human", text: "O-WEB 现在进展怎么样？" },
-  { ts: ts(8), role: "assistant", text: "## O-WEB 进展\n\n- **WEB-UI** LIVE @t9：四格已接上，正在调暗色边框\n- **WEB-DIST** 待你拍板：产物是否入库（推荐提交 `web/dist/index.html`）\n- **WEB-API** ✓ 已验证\n\n```sh\nloomr okr --repo alpha\n```\n\n详见 [预览](https://example.com/loomr)。" },
+  { ts: ts(8), role: "assistant", text: "## O-WEB 进展\n\n- **WEB-UI** LIVE @t9：四格已接上，正在调暗色边框\n- **WEB-DIST** 待你拍板：产物是否入库（推荐提交 `web/dist/index.html`）\n- **WEB-API** ✓ 已验证\n\n```sh\nloomr brief --repo alpha\n```\n\n详见 [预览](https://example.com/loomr)。" },
 ].map((m) => JSON.stringify(m)).join("\n") + "\n");
 
 const chat = chatHub({ dir: join(dir, "chat"), env: { ...process.env, FAKE_LOG: join(dir, "stdin.log") }, cwdOf: () => dir, brief: async () => "",
@@ -211,6 +242,55 @@ setRole(fileDeck, "S-guard", true, { terminal: "t1", agent: "antigravity", repo:
 const serverDeck = serve({ port: 0, env: { ...serveEnv, FEED_FILE: fileDeck }, exec: execDeck, chat });
 const baseDeck = "http://127.0.0.1:" + serverDeck.port;
 
+// The Lead's cards: t1 asks a two-question picker (one choice, then many) and, once answered, waits for an approval. The
+// fake helper answers `card` from what waits now, and `answer` / `approve` move the log on the way the agent would. `cardSays`:
+// the next outcomes the helper reports instead of "sent" (a picker that moved on screen), one per call.
+mkdirSync(join(dir, "cards"));
+const fileCards = join(dir, "cards", "feed-v2.jsonl");
+copyFileSync(file, fileCards);
+setRole(fileCards, "S-guard", true, { terminal: "t1", agent: "antigravity", repo: "alpha" });
+const CARD_Q = { toolUseId: "toolu_q", agent: "claude", delivery: "picker", state: "pending", questions: [
+  { id: "a", header: "Build", text: "web/dist/index.html 要不要随源码一起提交？", multi: false, options: [{ label: "提交产物", detail: "部署时不再现场构建", recommended: true }, { label: "只提交源码" }] },
+  { id: "b", header: "Checks", text: "合并前还要跑哪些检查？", multi: true, options: [{ label: "bun test" }, { label: "web smoke" }, { label: "harness check · 一条很长很长的选项文字用来确认三百二十像素的窄屏上也会整齐换行而不是溢出" }] }] };
+const CARD_P = { toolUseId: "toolu_p", title: "Bash command", command: "rm -rf web/dist && bun run build --outDir web/dist --emptyOutDir", tool: "Bash", state: "pending" };
+const cardsBase = () => [
+  { id: "cu1", k: "user", text: "开始合并前的准备", ts: 1 },
+  { id: "cq0", k: "question", ts: 2, question: { toolUseId: "toolu_q0", agent: "claude", state: "answered", answers: ["main"], questions: [{ id: "z", text: "合到哪个分支？", multi: false, options: [{ label: "main" }, { label: "dev" }] }] } },
+  { id: "ca1", k: "assistant", text: "先确认两件事。", ts: 3 },
+];
+const cardLog = { rows: cardsBase(), card: null, answers: [], approves: [], says: [] };
+const cardsReset = () => { cardLog.rows = [...cardsBase(), { id: "cq1", k: "question", ts: 4, question: { ...CARD_Q } }]; cardLog.card = { kind: "question", request: "toolu_q", unread: 0, question: CARD_Q }; cardLog.says = []; };
+cardsReset();
+const helperOut = (cmd, ...lines) => ({ code: 0, stdout: jsonl([{ type: "header", cmd, protocol: 1 }, ...lines, { type: "end", ok: true }]), stderr: "" });
+const execCards = async (cmd) => {
+  if (cmd[0] !== MODFEED || cmd[1] === "version" || cmd[1] === "picture" || cmd[cmd.indexOf("--terminal") + 1] !== "t1") return exec(cmd);
+  const arg = (k) => cmd[cmd.indexOf(k) + 1];
+  if (cmd[1] === "feed") return helperOut("feed", { type: "log", agent: "claude", path: "/fake/t1/cards.jsonl" }, ...cardLog.rows.map((r) => ({ type: "row", ...r })));
+  if (cmd[1] === "card") return helperOut("card", cardLog.card ? { type: "card", ...cardLog.card } : { type: "card" });
+  const said = cardLog.says.shift();
+  if (said) return helperOut(cmd[1], { type: "done", ...said });
+  if (cmd[1] === "answer") {
+    const answers = JSON.parse(arg("--answers"));
+    cardLog.answers.push([arg("--request"), answers]);
+    const q = cardLog.rows.find((r) => r.question?.toolUseId === arg("--request"));
+    if (q) q.question = { ...q.question, state: "answered", answers: answers.map((a, i) => [...a.picks.map((p) => CARD_Q.questions[i].options[p].label), ...(a.other ? [a.other] : [])].join(", ")) };
+    cardLog.rows.push({ id: "cp1", k: "perm", ts: 5, text: CARD_P.title, perm: { ...CARD_P } });
+    cardLog.card = { kind: "approval", request: "toolu_p", title: CARD_P.title, command: CARD_P.command, tool: "Bash" };
+    return helperOut("answer", { type: "done", result: "sent" });
+  }
+  if (cmd[1] === "approve") {
+    cardLog.approves.push([arg("--request"), cmd.includes("--allow") ? "allow" : "deny"]);
+    const p = cardLog.rows.find((r) => r.perm?.toolUseId === arg("--request"));
+    if (p) p.perm = { ...p.perm, state: "resolved" };
+    cardLog.rows.push({ id: "ca2", k: "assistant", text: "产物已重建，准备合并。", ts: 6 });
+    cardLog.card = null;
+    return helperOut("approve", { type: "done", result: "sent" });
+  }
+  return exec(cmd);
+};
+const serverCards = serve({ port: 0, env: { ...serveEnv, FEED_FILE: fileCards }, exec: execCards, chat });
+const baseCards = "http://127.0.0.1:" + serverCards.port;
+
 const cache = join(homedir(), process.platform === "darwin" ? "Library/Caches/ms-playwright" : ".cache/ms-playwright");
 const shell = existsSync(cache) && readdirSync(cache).filter((d) => d.startsWith("chromium_headless_shell-")).sort().at(-1);
 const executablePath = process.env.CHROME_PATH ?? (shell && readdirSync(join(cache, shell)).filter((d) => d.startsWith("chrome-headless-shell-")).map((d) => join(cache, shell, d, "chrome-headless-shell"))[0]);
@@ -224,10 +304,12 @@ const checks = [];
 const check = (name, ok) => { checks.push([name, ok]); console.log((ok ? "PASS " : "FAIL ") + name); };
 // theme: "dark" stores the header toggle's choice before load; the page is light-first and never follows a dark system.
 const feedStatus = [];
-const open = async ({ theme, url = base, ...opts }) => {
+// before(page) runs ahead of the first load (a fake clock, say).
+const open = async ({ theme, url = base, before, ...opts }) => {
   const ctx = await browser.newContext({ deviceScaleFactor: 2, ...opts });
   if (theme) await ctx.addInitScript((m) => localStorage.setItem("loomr.theme", m), theme);
   const page = await ctx.newPage();
+  if (before) await before(page);
   // The one 502 the smoke provokes on purpose (a send while Herdr is down, then Retry) is the only expected error.
   page.on("console", (m) => { if (m.type() === "error" && !(expect502 && /status of 502/.test(m.text()))) errors.push("console: " + m.text()); else if (m.type() === "error") expect502 = false; });
   page.on("pageerror", (e) => errors.push("pageerror: " + e.message));
@@ -412,7 +494,7 @@ const pickThenConfirm = async (card, name) => {
   await card.getByRole("button", { name: "Confirm", exact: true }).click();
 };
 
-// Ink only: every rendered colour is a grey step (paper, ink, hairlines); the hues allowed are a tiny red / green status dot and the
+// Ink only: every rendered colour is a grey step (paper, ink, hairlines); the hues allowed are a tiny red / green / amber status dot and the
 // red "!" badge of what waits for the human (.bang: at most 16px tall and 34px wide).
 // Each computed colour is normalised through a 1×1 canvas (so oklch / color-mix / rgba all compare the same way).
 async function assertInkOnly(page, where = "") {
@@ -502,7 +584,105 @@ async function assertAllWhite(page, where) {
 
 const chroma = (c) => { const [r, g, b] = (String(c).match(/[\d.]+/g) ?? []).map(Number); return (Math.max(r, g, b) - Math.min(r, g, b)) / 255; };
 
-try {
+// Selects a phrase inside the first rendered message paragraph containing it (scrolled to the middle), like a drag would.
+const selectPhrase = (p, phrase) => p.evaluate((phrase) => {
+  const walk = document.createTreeWalker(document.querySelector('section[aria-label="Lead chat"]'), NodeFilter.SHOW_TEXT);
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+    const i = n.data.indexOf(phrase);
+    if (i < 0 || !n.parentElement.closest("[data-quotable]")) continue;
+    n.parentElement.scrollIntoView({ block: "center" });
+    const r = document.createRange(); r.setStart(n, i); r.setEnd(n, i + phrase.length);
+    const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+    return true;
+  }
+  throw new Error("phrase not in a quotable message: " + phrase);
+}, phrase);
+const chipText = async (chip) => (await chip.innerText()).replace(/\s+/g, " ").trim();
+// Thumbnails decode (naturalWidth > 0) once loaded: the bytes came back through the allowlist as real PNGs.
+const picsLoaded = async (loc) => {
+  const end = Date.now() + 6000;
+  for (;;) {
+    const st = await loc.evaluateAll((els) => els.map((i) => ({ ok: i.complete && i.naturalWidth > 0, src: i.getAttribute("src") })));
+    if (st.length && st.every((x) => x.ok)) return st;
+    if (Date.now() > end) throw new Error("pictures not loaded: " + JSON.stringify(st));
+    await new Promise((r) => setTimeout(r, 100));
+  }
+};
+const pngFile = (name, w = 320, h = 200, tone = "a") => ({ name, mimeType: "image/png", buffer: makePng(w, h, ...TONES[tone]) });
+// The chat viewport's scroll geometry: gap is the distance from the bottom edge.
+const chatGeo = (p) => p.locator('section[aria-label="Lead chat"] [data-scroll-viewport]').evaluate((v) => ({ top: v.scrollTop, gap: v.scrollHeight - v.scrollTop - v.clientHeight, h: v.clientHeight }));
+const RAIL = 'aside[aria-label="Projects and live terminals"]';
+// Every rail row painted with a background (the pointer parked away): the one grey row, read from pixels, not classes.
+const greys = async (p, park = true) => {
+  if (park) await p.mouse.move(700, 5);
+  await p.waitForTimeout(220); // the .14s background transition
+  return p.locator(RAIL + " .srow").evaluateAll((els) => els.filter((e) => !/^(transparent|rgba\(0, 0, 0, 0\))$/.test(getComputedStyle(e).backgroundColor))
+    .map((e) => e.dataset.space ?? e.dataset.terminal ?? e.dataset.orchRow ?? e.textContent.trim()));
+};
+const greyIs = async (p, want, when, park) => {
+  const got = await greys(p, park), cur = await p.locator(RAIL + ' [aria-current="true"]').count();
+  if (JSON.stringify(got) !== JSON.stringify(want ? [want] : [])) throw new Error(when + ": grey rows " + JSON.stringify(got) + ", want " + want);
+  if (cur !== got.length) throw new Error(when + ": " + cur + " aria-current rows for " + got.length + " grey");
+};
+const same = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(what + ": " + JSON.stringify(got) + ", want " + JSON.stringify(want)); };
+const quoteSays = async (b, want) => { // the label, its icon and an unmoving width
+  const end = Date.now() + 3000, read = () => b.evaluate((e) => [e.innerText.trim(), e.dataset.quoted === "true"]);
+  let got = await read();
+  while (got[0] !== want && Date.now() < end) { await b.page().waitForTimeout(40); got = await read(); }
+  if (got[0] !== want || got[1] !== (want === "Quoted")) throw new Error("Quote button reads " + JSON.stringify(got) + ", want " + want);
+};
+// The Inbox's cards inside the Chat flow. lane(): what the Chat shows; deckInbox(): its Inbox twin.
+const lane = (p) => p.evaluate(() => {
+  const t = document.querySelector("[data-chat-track]");
+  if (!t) return { ids: "", page: null, height: 0 };
+  const box = t.getBoundingClientRect(), cards = [...t.querySelectorAll("[data-chat-card]")].map((c) => [c, c.getBoundingClientRect()]);
+  const view = cards.filter(([, r]) => r.left >= box.left && r.right <= box.right + 1);
+  return {
+    ids: cards.map(([c]) => c.dataset.chatCard).sort().join(" "), order: cards.map(([c]) => c.dataset.chatCard), current: view.map(([c]) => c.dataset.chatCard).join(" "),
+    page: document.querySelector("[data-chat-page]")?.textContent ?? null, lines: new Set(cards.map(([, r]) => Math.round(r.bottom))).size,
+    height: Math.round(t.closest("[data-chat-pending]").getBoundingClientRect().height), tallest: Math.round(Math.max(...cards.map(([, r]) => r.height))),
+    snap: getComputedStyle(t).scrollSnapType, after: [...document.querySelectorAll('section[aria-label="Lead chat"] [data-row]')].every((r) => r.getBoundingClientRect().bottom <= box.top + 1),
+  };
+});
+const laneIs = async (p, want, what) => {
+  const end = Date.now() + 8000;
+  let l;
+  do { l = await lane(p); if (Object.entries(want).every(([k, v]) => l[k] === v)) return l; await p.waitForTimeout(50); } while (Date.now() < end);
+  throw new Error(what + ": " + JSON.stringify(l) + ", want " + JSON.stringify(want));
+};
+const deckInbox = (p) => p.locator("[data-pending-card]").evaluateAll((els) => els.map((e) => e.dataset.pendingCard).sort().join(" "));
+// A finger drags the card in view: dx < 0 brings the next one. Chromium gets a real touch gesture; WebKit has none to synthesize.
+const swipe = async (p, dx) => {
+  const b = await p.locator("[data-chat-track]").boundingBox();
+  if (onWebkit) return p.locator("[data-chat-track]").evaluate((t, d) => t.scrollBy({ left: -Math.sign(d) * (t.firstElementChild.offsetWidth + 12), behavior: "smooth" }), dx);
+  const cdp = await p.context().newCDPSession(p);
+  await cdp.send("Input.synthesizeScrollGesture", { x: Math.round(b.x + b.width / 2), y: Math.round(b.y + b.height - 80), xDistance: dx, yDistance: 0, gestureSourceType: "touch", speed: 900 });
+  await cdp.detach();
+};
+// The Lead mode desk: its page, rail and what they read.
+const leadDesk = async () => {
+  const om = await open({ url: baseOrch, viewport: { width: 1440, height: 900 }, colorScheme: "light" });
+  const omRail = om.locator(RAIL), omSwitch = omRail.getByRole("button", { name: "Lead mode" });
+  const railRows = () => omRail.evaluate((el) => ({
+    spaces: [...el.querySelectorAll("[data-space]")].map((b) => b.dataset.space + ":" + (b.closest(".srow").querySelector("[data-space-fold]")?.getAttribute("aria-expanded") ?? "-")).join(" "),
+    rows: [...el.querySelectorAll("[data-orch-row], button[data-terminal]:not(.srow-main)")].map((b) => b.dataset.orchRow ?? b.dataset.terminal).join(" "),
+    sessions: el.querySelectorAll("[data-sessions]").length, all: el.querySelector('[data-space="*"]').innerText.replace(/\s+/g, " ").trim(),
+  }));
+  const inbox = () => om.locator("[data-pending-card]").evaluateAll((els) => els.map((e) => e.dataset.pendingCard).sort().join(" "));
+  const inboxTab = () => om.getByRole("tab", { name: /Inbox/ }).innerText().then((t) => t.replace(/\s+/g, " ").trim());
+  const pressed = async (want) => { if ((await omSwitch.getAttribute("aria-pressed")) !== want) throw new Error("Lead mode aria-pressed is not " + want); };
+  const modeKept = () => om.evaluate(() => localStorage.getItem("loomr.leadMode"));
+  const until = async (read, want, what) => { const end = Date.now() + 3000; let got = await read(); while (JSON.stringify(got) !== JSON.stringify(want) && Date.now() < end) { await om.waitForTimeout(50); got = await read(); } same(got, want, what); };
+  const railBadge = (sel) => omRail.locator(sel).first().evaluate((e) => { const b = e.matches("[data-alert]") ? e : e.querySelector("[data-alert]"); return b ? b.textContent : null; });
+  const fullRowsOpen = (spaces) => spaces === "*:- alpha:true beta:true gamma:false";
+  return { om, omRail, omSwitch, railRows, inbox, inboxTab, pressed, modeKept, until, railBadge, fullRowsOpen };
+};
+// The conversation a desk send leaves behind, for the scenes that only read it.
+const asked = () => orchSend("t1", "截图前最后确认一下？");
+
+const scenes = {};
+
+scenes.desk = async () => {
   const page = await open({ viewport: { width: 1440, height: 900 }, colorScheme: "dark" });
   await step("desktop 1440px renders chat history and both pending cards (including long-copy options)", async () => {
     await page.locator('[data-pending-card="WEB-DIST"]').getByText("确认构建产物入库方式").waitFor(); // the rail row reads the same title now
@@ -517,7 +697,7 @@ try {
     await page.getByLabel("Ask Lead").waitFor();
     await page.getByRole("tab", { name: /Inbox/ }).waitFor();
   });
-  await step("desktop right column has exactly 2 tabs: Inbox | Threads (no OKR, no feed)", async () => {
+  await step("desktop right column has exactly 2 tabs: Inbox | Threads", async () => {
     const tabs = await page.getByRole("tab").allInnerTexts();
     const names = tabs.map((t) => t.replace(/\d+/g, "").trim());
     if (names.join("|") !== "Inbox|Threads") throw new Error("tabs are " + names.join("|"));
@@ -607,20 +787,6 @@ try {
     await page.mouse.move(0, 0);
     await page.screenshot({ path: join(out, "desktop-light-herdr-chat.png") });
   });
-  // Selects a phrase inside the first rendered message paragraph containing it (scrolled to the middle), like a drag would.
-  const selectPhrase = (p, phrase) => p.evaluate((phrase) => {
-    const walk = document.createTreeWalker(document.querySelector('section[aria-label="Lead chat"]'), NodeFilter.SHOW_TEXT);
-    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
-      const i = n.data.indexOf(phrase);
-      if (i < 0 || !n.parentElement.closest("[data-quotable]")) continue;
-      n.parentElement.scrollIntoView({ block: "center" });
-      const r = document.createRange(); r.setStart(n, i); r.setEnd(n, i + phrase.length);
-      const s = getSelection(); s.removeAllRanges(); s.addRange(r);
-      return true;
-    }
-    throw new Error("phrase not in a quotable message: " + phrase);
-  }, phrase);
-  const chipText = async (chip) => (await chip.innerText()).replace(/\s+/g, " ").trim();
   await step("message Quote: hover reveals one quiet Quote per message, chip shows Re HH:MM + anchor, × / Esc clear it, a send carries only Re [HH:MM] \"anchor\" — text", async () => {
     const ta = page.getByLabel("Ask Lead"), chip = chatPane.locator("[data-quote-chip]"), btn = chatPane.locator('[data-quote-row="a0"]');
     await page.mouse.move(0, 0);
@@ -684,17 +850,6 @@ try {
     if (JSON.stringify(sends.at(-1)) !== JSON.stringify(["t1", want])) throw new Error("hc send got " + JSON.stringify(sends.at(-1)));
     await assertNoOverflow(page);
   });
-  // Thumbnails decode (naturalWidth > 0) once loaded: the bytes came back through the allowlist as real PNGs.
-  const picsLoaded = async (loc) => {
-    const end = Date.now() + 6000;
-    for (;;) {
-      const st = await loc.evaluateAll((els) => els.map((i) => ({ ok: i.complete && i.naturalWidth > 0, src: i.getAttribute("src") })));
-      if (st.length && st.every((x) => x.ok)) return st;
-      if (Date.now() > end) throw new Error("pictures not loaded: " + JSON.stringify(st));
-      await new Promise((r) => setTimeout(r, 100));
-    }
-  };
-  const pngFile = (name, w = 320, h = 200, tone = "a") => ({ name, mimeType: "image/png", buffer: makePng(w, h, ...TONES[tone]) });
   await step("row pictures: user-row thumbnails via the /api/orch/pic allowlist, the quiet chip keeps its tool screenshot, '1 image' fallback", async () => {
     const user = chatPane.locator('[data-row="user"] [data-pics="2"] img');
     const st = await picsLoaded(user);
@@ -788,8 +943,11 @@ try {
     await page.locator('[data-chat-mode="herdr"][data-orch="t1"]').waitFor();
     await chatPane.getByText("收到：截图前最后确认一下？").waitFor();
   });
-  // The chat viewport's scroll geometry: gap is the distance from the bottom edge.
-  const chatGeo = (p) => p.locator('section[aria-label="Lead chat"] [data-scroll-viewport]').evaluate((v) => ({ top: v.scrollTop, gap: v.scrollHeight - v.scrollTop - v.clientHeight, h: v.clientHeight }));
+};
+
+scenes.scroll = async () => {
+  const page = await open({ viewport: { width: 1440, height: 900 }, colorScheme: "dark" });
+  const chatPane = page.locator('section[aria-label="Lead chat"]');
   await step("sticky bottom + jump pill: new rows follow only at the bottom; reading back up is never pulled down, a ↓ pill jumps to the latest; each capsule keeps its scroll", async () => {
     const vp = chatPane.locator("[data-scroll-viewport]");
     const n0 = ORCH_ROWS.t1.length;
@@ -841,7 +999,7 @@ try {
     // The Inbox | Threads column keeps its own position per tab.
     const board = page.locator('[role="tabpanel"]').locator("xpath=..");
     await page.getByRole("tab", { name: /Threads/ }).click();
-    await page.locator('[data-deliverable-group="inProgress"]').waitFor();
+    await page.locator('[data-deliverable-group="live"]').waitFor();
     const room = await board.evaluate((v) => v.scrollHeight - v.clientHeight);
     if (room > 40) {
       await board.evaluate((v) => v.scrollTo({ top: 40 }));
@@ -897,6 +1055,11 @@ try {
     if ((await chatGeo(page)).gap > 96) throw new Error("own send did not land at the bottom");
     if (JSON.stringify(sends.at(-1)) !== JSON.stringify(["t1", Array.from({ length: 12 }, (_, i) => "第 " + (i + 1) + " 行").join("\n")])) throw new Error("multi-line send got " + JSON.stringify(sends.at(-1)));
   });
+};
+
+scenes.worker = async () => {
+  asked();
+  const page = await open({ viewport: { width: 1440, height: 900 }, colorScheme: "dark" });
   await step("light-first: a dark system still opens Flockbook paper, the header toggle switches to dark", async () => {
     const isDark = () => page.evaluate(() => document.documentElement.classList.contains("dark"));
     if (await isDark()) throw new Error("opened .dark under a dark system");
@@ -1022,19 +1185,6 @@ try {
     await page.getByText("O-WEB 进展").waitFor();
   });
   // The left rail as a Workspace directory, on its own fresh page (nothing remembered, scope All Workspaces).
-  const RAIL = 'aside[aria-label="Projects and live terminals"]';
-  // Every rail row painted with a background (the pointer parked away): the one grey row, read from pixels, not classes.
-  const greys = async (p, park = true) => {
-    if (park) await p.mouse.move(700, 5);
-    await p.waitForTimeout(220); // the .14s background transition
-    return p.locator(RAIL + " .srow").evaluateAll((els) => els.filter((e) => !/^(transparent|rgba\(0, 0, 0, 0\))$/.test(getComputedStyle(e).backgroundColor))
-      .map((e) => e.dataset.space ?? e.dataset.terminal ?? e.dataset.orchRow ?? e.textContent.trim()));
-  };
-  const greyIs = async (p, want, when, park) => {
-    const got = await greys(p, park), cur = await p.locator(RAIL + ' [aria-current="true"]').count();
-    if (JSON.stringify(got) !== JSON.stringify(want ? [want] : [])) throw new Error(when + ": grey rows " + JSON.stringify(got) + ", want " + want);
-    if (cur !== got.length) throw new Error(when + ": " + cur + " aria-current rows for " + got.length + " grey");
-  };
   const tree = await open({ viewport: { width: 1440, height: 900 }, colorScheme: "light" });
   const rail = tree.locator(RAIL), gone = (s) => rail.locator(s).waitFor({ state: "detached" });
   // How a workspace row reads: its name's weight and ink, and the tick of the active scope.
@@ -1055,21 +1205,43 @@ try {
     m = await at();
     if (m.stray || !m.below.startsWith("Workspaces")) throw new Error("All was unfolded by a click " + JSON.stringify(m));
   });
-  await step("rail: a single grey row follows what is on screen (Lead, worker, session, a session in the Chat, All), never the open workspace", async () => {
+  await step("rail: a single grey row follows what is on screen (Lead, worker, session, a session in the Chat, All), never the open workspace; the scope follows the pick out of All", async () => {
+    // The scope as stored and as the right column reads it: Threads counts every workspace's threads under All, fewer under alpha.
+    const listed = () => tree.locator('[role="tabpanel"][data-panel="deliverables"] [data-deliverable-group] .grp .n').allInnerTexts().then((ns) => ns.reduce((n, t) => n + Number(t.replace(/\D/g, "")), 0));
+    let every = 0;
+    const scopeIs = async (want, when) => {
+      const got = await tree.evaluate(() => localStorage.getItem("loomr.repo"));
+      if ((got ?? "") !== want) throw new Error(when + ": scope is " + got + ", want " + want);
+      const ok = (n) => (want ? n > 0 && n < every : n === every), end = Date.now() + 3000;
+      let n = await listed();
+      while (!ok(n) && Date.now() < end) { await tree.waitForTimeout(40); n = await listed(); }
+      if (!ok(n)) throw new Error(when + ": the right column lists " + n + " threads, All lists " + every);
+    };
+    await tree.getByRole("tab", { name: /Threads/ }).click();
+    await tree.locator('[data-deliverable-group]').first().waitFor();
+    every = await listed();
+    await scopeIs("", "first page");
     await rail.locator("[data-orchestrator]").click();
     await greyIs(tree, "t1", "Lead picked");
+    await scopeIs("alpha", "a Lead picked under All Workspaces");
+    await rail.locator('[data-space="*"]').click();
+    await greyIs(tree, "*", "All after the Lead");
+    await scopeIs("", "All after the Lead");
     await rail.locator('[data-terminal="t9"]').click();
     await tree.locator('section[data-worker="t9"]').waitFor();
     await greyIs(tree, "t9", "worker");
+    await scopeIs("alpha", "a worker picked under All Workspaces");
     await rail.locator('[data-terminal="t11"]').click();
     await tree.locator('section[data-worker="t11"]').waitFor();
     await greyIs(tree, "t11", "session");
     await rail.locator('[data-terminal="t2"]').click();
     await tree.locator('[data-chat-mode="herdr"][data-orch="t2"]').waitFor();
     await greyIs(tree, "t2", "a plain session in the Chat");
-    if (await tree.evaluate(() => localStorage.getItem("loomr.repo"))) throw new Error("picking an agent left All Workspaces");
+    await scopeIs("alpha", "agents picked under All Workspaces");
     await rail.locator('[data-space="*"]').click();
     await greyIs(tree, "*", "All");
+    await scopeIs("", "All picked");
+    await tree.getByRole("tab", { name: /Inbox/ }).click();
     await rail.locator('[data-terminal="t1"]').click();
     await tree.locator('[data-chat-mode="herdr"][data-orch="t1"]').waitFor();
     await greyIs(tree, "t1", "back on t1");
@@ -1128,12 +1300,14 @@ try {
     await gone('[data-folder="alpha"]');
     if ((await chevron("alpha").getAttribute("aria-expanded")) !== "false") throw new Error("a folded chevron should say aria-expanded=false");
     await tree.locator('section[data-worker="t7"]').waitFor();
-    await scopeIs("", "folding alpha");
+    await scopeIs("alpha", "folding alpha");
     await greyIs(tree, null, "the viewed worker is folded away");
     await chevron("alpha").click();
     await rail.locator('[data-folder="alpha"]').waitFor();
     await tree.locator('section[data-worker="t7"]').waitFor();
-    await scopeIs("", "unfolding alpha");
+    await scopeIs("alpha", "unfolding alpha");
+    await rail.locator('[data-space="*"]').click();
+    await scopeIs("", "All Workspaces");
     await chevron("alpha").click();
     await gone('[data-folder="alpha"]');
     await name("alpha").click();
@@ -1203,23 +1377,10 @@ try {
     await assertInkOnly(tree, "rail after reload");
     await tree.context().close();
   });
+};
 
-  // Lead mode: the rail narrowed to the Leads and their workers; the Inbox and All Workspaces never lose a decision.
-  const om = await open({ url: baseOrch, viewport: { width: 1440, height: 900 }, colorScheme: "light" });
-  const omRail = om.locator(RAIL), omSwitch = omRail.getByRole("button", { name: "Lead mode" });
-  const railRows = () => omRail.evaluate((el) => ({
-    spaces: [...el.querySelectorAll("[data-space]")].map((b) => b.dataset.space + ":" + (b.closest(".srow").querySelector("[data-space-fold]")?.getAttribute("aria-expanded") ?? "-")).join(" "),
-    rows: [...el.querySelectorAll("[data-orch-row], button[data-terminal]:not(.srow-main)")].map((b) => b.dataset.orchRow ?? b.dataset.terminal).join(" "),
-    sessions: el.querySelectorAll("[data-sessions]").length, all: el.querySelector('[data-space="*"]').innerText.replace(/\s+/g, " ").trim(),
-  }));
-  const inbox = () => om.locator("[data-pending-card]").evaluateAll((els) => els.map((e) => e.dataset.pendingCard).sort().join(" "));
-  const inboxTab = () => om.getByRole("tab", { name: /Inbox/ }).innerText().then((t) => t.replace(/\s+/g, " ").trim());
-  const pressed = async (want) => { if ((await omSwitch.getAttribute("aria-pressed")) !== want) throw new Error("Lead mode aria-pressed is not " + want); };
-  const modeKept = () => om.evaluate(() => localStorage.getItem("loomr.leadMode"));
-  const same = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(what + ": " + JSON.stringify(got) + ", want " + JSON.stringify(want)); };
-  const until = async (read, want, what) => { const end = Date.now() + 3000; let got = await read(); while (JSON.stringify(got) !== JSON.stringify(want) && Date.now() < end) { await om.waitForTimeout(50); got = await read(); } same(got, want, what); };
-  const railBadge = (sel) => omRail.locator(sel).first().evaluate((e) => { const b = e.matches("[data-alert]") ? e : e.querySelector("[data-alert]"); return b ? b.textContent : null; });
-  const fullRowsOpen = (spaces) => spaces === "*:- alpha:true beta:true gamma:false";
+scenes.lead = async () => {
+  const { om, omRail, omSwitch, railRows, inbox, inboxTab, pressed, modeKept, railBadge, fullRowsOpen } = await leadDesk();
   let fullRail, fullInbox, fullTab;
   await step("rail badges: a red ! ends each blocked row, folds and workspaces carry the count, calm rows none; an empty workspace starts folded and opens by hand", async () => {
     await omRail.locator('[data-terminal="t11"]').waitFor();
@@ -1335,6 +1496,14 @@ try {
     await omRail.locator('[data-orch-row="t1"]').waitFor();
     same(await metas(), "t1=LEAD agy", "back to one Lead");
   });
+  await om.context().close();
+};
+
+scenes.rename = async () => {
+  const { om, omRail, omSwitch, railRows, inbox, pressed, modeKept, until } = await leadDesk();
+  await om.locator('[data-pending-card="BETA-ASK"]').waitFor();
+  const fullInbox = await inbox();
+  await omSwitch.click();
   await step("rename a Lead in place: nothing extra at rest, double-click or the hover pencil, Esc cancels, Enter names the rail row and its Chat capsule, a reload keeps it, empty goes back to LEAD agy", async () => {
     const row = omRail.locator('[data-orch-row="t1"]'), field = row.locator("input[data-rename]"), pencil = row.locator("[data-rename-orch]");
     const reads = () => row.locator(".srow-main").innerText().then((t) => t.replace(/\s+/g, " ").trim());
@@ -1472,14 +1641,11 @@ try {
       await p.context().close();
     }
   });
+};
 
+scenes.inbox = async () => {
+  const page = await open({ viewport: { width: 1440, height: 900 }, colorScheme: "dark", theme: "dark" });
   const composer = page.getByLabel("Ask Lead");
-  const quoteSays = async (b, want) => { // the label, its icon and an unmoving width
-    const end = Date.now() + 3000, read = () => b.evaluate((e) => [e.innerText.trim(), e.dataset.quoted === "true"]);
-    let got = await read();
-    while (got[0] !== want && Date.now() < end) { await page.waitForTimeout(40); got = await read(); }
-    if (got[0] !== want || got[1] !== (want === "Quoted")) throw new Error("Quote button reads " + JSON.stringify(got) + ", want " + want);
-  };
   await step("Inbox Quote fills the Lead composer with the thread's context, closes a worker view, and focuses it", async () => {
     await page.locator('[data-terminal="t9"]').click();
     await page.locator('section[data-worker="t9"]').waitFor();
@@ -1547,54 +1713,95 @@ try {
     await page.locator('[data-pending-card="WEB-DIST"]').waitFor({ timeout: 8000 });
     if (Object.keys(await snoozeOf()).length) throw new Error("expired entry kept");
   });
-  await step("Threads tab: deliverableGroups (only Active expanded; Recent folded to one header until clicked, then 5 rows + Show more; rest folded), verified rows show ✓ and their card names the past worker without repeating Verified, an unfolded card collapses by its chevron, batched history (10 + Older), full-history search, Quote, open link, long body expand, inline reply, zero overflow", async () => {
+};
+
+scenes.threads = async () => {
+  const page = await open({ viewport: { width: 1440, height: 900 }, colorScheme: "dark", theme: "dark" });
+  const composer = page.getByLabel("Ask Lead");
+  await step("Threads tab: three states (Live full cards first; Unverified open with 5 fresh one-line rows, then +5 older; Verified and Snoozed folded), amber Unverified dots, a red terminal-blocked dot, no Done/Stalled/Recent, verified rows show ✓ and their card names the past worker without repeating Verified, an unfolded card collapses by its chevron, batched history (10 + Older), full-history search, Quote, open link, long body expand, inline reply, zero overflow", async () => {
     await page.getByRole("tab", { name: /Threads/ }).click();
     await page.getByPlaceholder("Search threads…").waitFor();
-    const recent = page.locator('[data-deliverable-group="recent"]');
-    // Finished work never reads as open work: Recent starts as one folded header row, like Snoozed/Older.
-    const recentToggle = recent.locator('[data-group-toggle="recent"]');
-    if ((await recentToggle.getAttribute("aria-expanded")) !== "false") throw new Error("Recent should start folded");
-    if (await recent.locator("[data-stream-card]").count()) throw new Error("folded Recent leaks rows");
-    if (!/^Recent \(7\)$/.test((await recentToggle.innerText()).trim())) throw new Error("Recent header reads " + (await recentToggle.innerText()));
-    const firstGroup = await page.locator("[data-deliverable-group]").first().getAttribute("data-deliverable-group");
-    if (firstGroup !== "inProgress") throw new Error("Active should lead the Threads tab, got " + firstGroup);
-    await recentToggle.click();
-    if ((await recentToggle.getAttribute("aria-expanded")) !== "true") throw new Error("Recent should open on click");
-    if ((await recent.locator("[data-stream-card]").count()) !== 5) throw new Error("Recent should show 5 rows once opened");
-    await recent.locator('[data-group-more="recent"]').getByText("Show more", { exact: true }).click();
-    if ((await recent.locator("[data-stream-card]").count()) !== 7) throw new Error("Show more should reveal all 7 rows");
-    await recent.getByRole("button", { name: "Show less", exact: true }).click();
-    for (const k of ["stalled", "snoozed", "archived"]) if (await page.locator(`[data-deliverable-group="${k}"] [data-stream-card]`).count()) throw new Error(k + " should be folded");
-    // Non-Active rows are one line by default: title + status dot + time, no body, links or actions.
-    if ((await recent.locator('[data-compact="row"]').count()) !== 5) throw new Error("Recent rows should all be compact by default");
-    if (await recent.locator("[data-cite], [data-pin], [data-stream-latest], [data-history-toggle], [data-unsnooze]").count()) throw new Error("compact rows leak body/links/actions");
-    for (const h of await recent.locator('[data-compact="row"]').evaluateAll((els) => els.map((e) => e.getBoundingClientRect().height))) if (h > 48) throw new Error("compact row is not one line: " + h + "px");
-    const titleClip = await recent.locator('[data-compact-row="WEB-HIST"] [data-row-title]').evaluate((el) => ({ ws: getComputedStyle(el).whiteSpace, of: getComputedStyle(el).textOverflow }));
+    const groupKeys = await page.locator("[data-deliverable-group]").evaluateAll((els) => els.map((e) => e.getAttribute("data-deliverable-group")));
+    if (JSON.stringify(groupKeys) !== JSON.stringify(["live", "unverified", "verified"])) throw new Error("Threads groups should read live, unverified, verified: " + groupKeys);
+    const board = await page.locator('[role="tabpanel"]').innerText();
+    for (const old of ["Done", "Stalled", "Recent", "Queued", "Active"]) if (new RegExp("\\b" + old + "\\b").test(board)) throw new Error("the Threads tab still says " + old);
+    const unverified = page.locator('[data-deliverable-group="unverified"]');
+    // Unverified is open: a plain header, no fold toggle; its fresh rows show, the 5-day-old DELIV rows wait behind +5 older.
+    if (await unverified.locator("[data-group-toggle]").count()) throw new Error("Unverified should not fold");
+    if (!/^Unverified \(10\)$/.test((await unverified.locator(".grp").first().innerText()).trim())) throw new Error("Unverified header reads " + (await unverified.locator(".grp").first().innerText()));
+    const freshIds = await unverified.locator("[data-compact-row]").evaluateAll((els) => els.map((e) => e.getAttribute("data-compact-row")));
+    if (JSON.stringify([...freshIds].sort()) !== JSON.stringify(["BETA-DOCS", "O-WEB", "WEB-HIST", "WEB-MD", "WEB-PERM"])) throw new Error("Unverified should show its 5 fresh rows: " + freshIds);
+    const older = unverified.locator('[data-group-more="unverified"]');
+    if ((await older.innerText()).trim() !== "+5 older") throw new Error("the aged row reads " + (await older.innerText()));
+    await older.click();
+    const all = await unverified.locator("[data-compact-row]").evaluateAll((els) => els.map((e) => e.getAttribute("data-compact-row")));
+    if (all.length !== 10 || !all.slice(5).every((id) => /^DELIV-/.test(id))) throw new Error("+5 older should add the DELIV rows last: " + all);
+    // Every row waiting for a verify wears an amber dot; the worker stuck on a terminal prompt wears a red one.
+    const dots = await unverified.locator("[data-compact-row]").evaluateAll((els) => els.map((e) => { const d = e.querySelector(".dot"); return { id: e.getAttribute("data-compact-row"), label: d?.getAttribute("data-task-status"), dot: d ? getComputedStyle(d).backgroundColor : null }; }));
+    for (const r of dots) {
+      const [cr, cg, cb] = (r.dot?.match(/[\d.]+/g) ?? []).map(Number);
+      const ok = r.id === "WEB-PERM" ? r.label === "Blocked" && cr > 150 && cr > cg * 1.5 && cr > cb * 1.2 : r.label === "Unverified" && cr > 180 && cr > cg && cg > cb * 1.3 && cb < 120;
+      if (!ok) throw new Error("Unverified row dot is off: " + JSON.stringify(r));
+    }
+    await unverified.getByRole("button", { name: "Show less", exact: true }).click();
+    if ((await unverified.locator("[data-compact-row]").count()) !== 5) throw new Error("Show less should fold back to the fresh rows");
+    for (const k of ["verified", "snoozed"]) if (await page.locator(`[data-deliverable-group="${k}"] [data-stream-card]`).count()) throw new Error(k + " should be folded");
+    const verified = page.locator('[data-deliverable-group="verified"]');
+    if ((await verified.locator('[data-group-toggle="verified"]').getAttribute("aria-expanded")) !== "false") throw new Error("Verified should start folded");
+    // Non-Live rows are one line by default: title + status dot + time, no body, links or actions.
+    if ((await unverified.locator('[data-compact="row"]').count()) !== 5) throw new Error("Unverified rows should all be compact by default");
+    if (await unverified.locator("[data-cite], [data-pin], [data-stream-latest], [data-history-toggle], [data-unsnooze]").count()) throw new Error("compact rows leak body/links/actions");
+    for (const h of await unverified.locator('[data-compact="row"]').evaluateAll((els) => els.map((e) => e.getBoundingClientRect().height))) if (h > 48) throw new Error("compact row is not one line: " + h + "px");
+    const titleClip = await unverified.locator('[data-compact-row="WEB-HIST"] [data-row-title]').evaluate((el) => ({ ws: getComputedStyle(el).whiteSpace, of: getComputedStyle(el).textOverflow }));
     if (titleClip.ws !== "nowrap" || titleClip.of !== "ellipsis") throw new Error("compact title should truncate on one line: " + JSON.stringify(titleClip));
-    // Active keeps full cards; a worker whose terminal hc reports blocked badges a loud Blocked instead of Live.
-    const active = page.locator('[data-deliverable-group="inProgress"]');
-    if (await active.locator('[data-compact="row"]').count()) throw new Error("Active must not fold to rows");
-    const perm = active.locator('[data-stream-card="WEB-PERM"] [data-terminal-blocked="t6"]');
+    // Live keeps full cards and holds only a working terminal.
+    const live = page.locator('[data-deliverable-group="live"]');
+    if (await live.locator('[data-compact="row"]').count()) throw new Error("Live must not fold to rows");
+    const liveIds = await live.locator("[data-stream-card]").evaluateAll((els) => els.map((e) => e.getAttribute("data-stream-card")));
+    if (JSON.stringify(liveIds) !== JSON.stringify(["WEB-UI"])) throw new Error("Live should hold only the working WEB-UI: " + liveIds);
+    if ((await live.locator('[data-stream-card="WEB-UI"] [data-task-status]').innerText()).trim() !== "Live") throw new Error("a working terminal should read Live");
+    // A worker whose terminal hc reports blocked is not working: it sits in Unverified and its card badges a loud Blocked.
+    await unverified.locator('[data-compact-row="WEB-PERM"]').click();
+    const perm = unverified.locator('[data-stream-card="WEB-PERM"] [data-terminal-blocked="t6"]');
     if ((await perm.innerText()).trim() !== "Blocked") throw new Error("terminal-blocked badge reads " + (await perm.innerText()));
     const permDot = await perm.evaluate((el) => { const d = el.parentElement.querySelector(".dot"); return d ? getComputedStyle(d).backgroundColor : ""; });
     const [pr, pg, pb] = (permDot.match(/[\d.]+/g) ?? []).map(Number);
     if (!(pr > 150 && pr > pg * 1.5 && pr > pb * 1.2)) throw new Error("terminal-blocked status dot is not red: " + permDot);
     const permInk = await perm.evaluate((el) => [getComputedStyle(el).color, getComputedStyle(el).fontWeight]);
     if (chroma(permInk[0]) > 0.06 || Number(permInk[1]) < 500) throw new Error("terminal-blocked label should be weighted ink, not colour: " + permInk.join(" "));
-    if ((await active.locator('[data-stream-card="WEB-UI"] [data-task-status]').innerText()).trim() !== "Live") throw new Error("a working terminal should stay Live");
-    await page.locator('[data-deliverable-group="inProgress"]').evaluate((el) => el.closest("[data-scroll-viewport]").scrollTo(0, 0));
+    await unverified.locator('[data-stream-card="WEB-PERM"] [data-compact-row="WEB-PERM"][aria-expanded="true"]').click();
+    await unverified.locator('[data-stream-card="WEB-PERM"][data-compact="row"]').waitFor();
+    await page.locator('[data-deliverable-group="live"]').evaluate((el) => el.closest("[data-scroll-viewport]").scrollTo(0, 0));
     await page.mouse.move(0, 0);
     await page.screenshot({ path: join(out, "desktop-compact-threads.png") });
     // Clicking a row opens the full card in place; clicking its head again folds it back.
-    // WEB-API is VERIFIED with no live terminal: its row shows a ✓ (no dot), its card a plain @t3 nobody can click, its Quote no (@t3).
-    if ((await recent.locator('[data-compact-row="WEB-API"] [data-verified-mark]').innerText()).trim() !== "✓") throw new Error("verified row should show ✓");
-    await recent.locator('[data-compact-row="WEB-API"]').click();
-    await recent.locator('[data-stream-card="WEB-API"][data-compact="open"] [data-cite]').waitFor();
-    const apiCard = recent.locator('[data-stream-card="WEB-API"]');
+    // WEB-API is VERIFIED: open the folded Verified group to reach it.
+    await verified.locator('[data-group-toggle="verified"]').click();
+    // WEB-API is VERIFIED with no live terminal: its row shows a ✓ (no dot), its card head the same grey ✓, a quiet @t3, its Quote no (@t3).
+    if ((await verified.locator('[data-compact-row="WEB-API"] [data-verified-mark]').innerText()).trim() !== "✓") throw new Error("verified row should show ✓");
+    await verified.locator('[data-compact-row="WEB-API"]').click();
+    await verified.locator('[data-stream-card="WEB-API"][data-compact="open"] [data-cite]').waitFor();
+    const apiCard = verified.locator('[data-stream-card="WEB-API"]');
+    if ((await apiCard.locator(".kick [data-verified-mark]").innerText()).trim() !== "✓" || await apiCard.locator(".kick .dot").count()) throw new Error("the verified card head should carry the ✓, not a dot");
     const past = apiCard.locator("[data-card-foot] [data-past-worker]");
     if ((await past.innerText()).trim() !== "@t3") throw new Error("verified card should name who ran it, reads " + (await past.innerText()));
-    if (await past.evaluate((e) => Boolean(e.closest("button, a")))) throw new Error("a dead terminal must not be clickable");
-    if (await apiCard.locator("[data-verified-mark]").count() || /✓|verified/i.test(await apiCard.locator("[data-card-foot]").innerText())) throw new Error("the footer repeats Verified");
+    if ((await past.getAttribute("title")) !== "@t3 · no longer live") throw new Error("the gone terminal lost its tooltip: " + (await past.getAttribute("title")));
+    // On a desk the gone @t3 opens WEB-API's own record in the middle column (the DELIV threads ran on t3 too), read-only: no Terminal, no composer.
+    await past.click();
+    const gone = page.locator('section[data-worker="t3"]');
+    await gone.locator("[data-goal] h2").waitFor();
+    if ((await gone.locator("[data-goal] h2").innerText()).trim() !== "HTTP API 契约回归") throw new Error("the past @t3 opened another thread: " + (await gone.locator("[data-goal] h2").innerText()));
+    if (!(await gone.locator("[data-goal]").innerText()).includes("WEB-API")) throw new Error("the past worker view does not name WEB-API");
+    if (!(await gone.locator('ol[aria-label="Timeline"] [data-kind="evidence"]').count())) throw new Error("the past worker view has no Timeline evidence");
+    if (await gone.getByRole("button", { name: "Terminal" }).count()) throw new Error("an offline worker must not offer a live Terminal");
+    if (await gone.locator("textarea, [data-cbox]").count()) throw new Error("an offline worker must not offer a composer");
+    if (!/no longer live/.test(await gone.locator("[data-offline-note]").innerText())) throw new Error("the offline worker view does not say it is read-only");
+    if (await page.locator('[role="dialog"]').count()) throw new Error("the past @t3 opened a terminal sheet");
+    await page.screenshot({ path: join(out, "desktop-past-worker.png") });
+    await gone.getByRole("button", { name: "Back to Chat" }).click();
+    await gone.waitFor({ state: "detached" });
+    await composer.waitFor();
+    if (await apiCard.locator("[data-card-foot] [data-verified-mark]").count() || /✓|verified/i.test(await apiCard.locator("[data-card-foot]").innerText())) throw new Error("the footer repeats Verified");
     if (((await apiCard.innerText()).match(/verified/gi) ?? []).length !== 1) throw new Error("Verified should be said once: " + (await apiCard.innerText()));
     await assertCardFoot(page);
     await apiCard.locator("[data-cite]").click();
@@ -1603,18 +1810,18 @@ try {
     await quoteSays(apiCard.locator("[data-cite]"), "Quote");
     await valueOf(composer, 'Re: "HTTP API 契约回归" (WEB-API): ');
     await composer.fill("");
-    await recent.locator('[data-stream-card="WEB-API"] [data-compact-row="WEB-API"][aria-expanded="true"]').click();
-    await recent.locator('[data-stream-card="WEB-API"][data-compact="row"]').waitFor();
-    await recent.locator('[data-compact-row="WEB-API"]').click();
+    await verified.locator('[data-stream-card="WEB-API"] [data-compact-row="WEB-API"][aria-expanded="true"]').click();
+    await verified.locator('[data-stream-card="WEB-API"][data-compact="row"]').waitFor();
+    await verified.locator('[data-compact-row="WEB-API"]').click();
     const collapse = apiCard.getByRole("button", { name: "Collapse", exact: true });
     if ((await collapse.getAttribute("title")) !== "Collapse") throw new Error("the collapse button has no tooltip");
     const corner = await collapse.evaluate((e) => { const b = e.getBoundingClientRect(), c = e.closest("article").getBoundingClientRect(); return [c.right - b.right, b.top - c.top]; });
     if (corner.some((d) => d < 0 || d > 20)) throw new Error("the collapse button is not in the card's top-right corner: " + corner);
     await collapse.click();
-    await recent.locator('[data-stream-card="WEB-API"][data-compact="row"]').waitFor();
-    if (await page.locator('[data-deliverable-group="inProgress"] [data-collapse]').count()) throw new Error("an Active card has nothing to collapse to");
-    await recent.locator('[data-compact-row="WEB-HIST"]').click();
-    await recent.locator('[data-stream-card="WEB-HIST"][data-compact="open"]').waitFor();
+    await verified.locator('[data-stream-card="WEB-API"][data-compact="row"]').waitFor();
+    if (await page.locator('[data-deliverable-group="live"] [data-collapse]').count()) throw new Error("a Live card has nothing to collapse to");
+    await unverified.locator('[data-compact-row="WEB-HIST"]').click();
+    await unverified.locator('[data-stream-card="WEB-HIST"][data-compact="open"]').waitFor();
     const link = page.locator('[data-stream-card="WEB-HIST"] [data-pin] a[href]').first();
     if ((await link.getAttribute("href")) !== "https://example.com/loomr/stars-preview") throw new Error("WEB-HIST open link href " + (await link.getAttribute("href")));
     await composer.fill("先看这个");
@@ -1622,19 +1829,19 @@ try {
     await valueOf(composer, '先看这个\nRe: "前十明星候选页与动态历史批加载回归" (WEB-HIST): ');
     if (!(await composer.evaluate((el) => el === document.activeElement))) throw new Error("composer not focused after Threads Quote");
     await composer.fill("");
-    await page.locator('[data-deliverable-group="inProgress"] [data-stream-card="WEB-UI"]').waitFor();
-    await page.locator('[data-deliverable-group="recent"] [data-stream-card="WEB-HIST"]').waitFor();
-    await page.locator('[data-deliverable-group="recent"] [data-stream-card="WEB-API"]').waitFor();
-    // Every visible card appears strictly once (14-event WEB-HIST occupies 1 card) and non-live OPEN threads stay folded by default.
+    await page.locator('[data-deliverable-group="live"] [data-stream-card="WEB-UI"]').waitFor();
+    await page.locator('[data-deliverable-group="unverified"] [data-stream-card="WEB-HIST"]').waitFor();
+    await page.locator('[data-deliverable-group="verified"] [data-stream-card="WEB-API"]').waitFor();
+    // Every visible card appears strictly once (14-event WEB-HIST occupies 1 card); an unverified thread with no worker stays one line.
     const ids = await page.locator("[data-stream-card]").evaluateAll((els) => els.map((e) => e.getAttribute("data-stream-card")));
     if (ids.length !== new Set(ids).size) throw new Error("duplicate stream cards: " + ids.join(","));
     if (ids.filter((x) => x === "WEB-HIST").length !== 1) throw new Error("WEB-HIST should occupy 1 card");
-    if (ids.includes("BETA-DOCS")) throw new Error("BETA-DOCS (no live worker, no link) should be folded by default");
+    if ((await page.locator('[data-stream-card="BETA-DOCS"]').getAttribute("data-compact")) !== "row") throw new Error("BETA-DOCS (no live worker) should be one compact row by default");
     const histCard = page.locator('[data-stream-card="WEB-HIST"]');
     await histCard.locator("[data-stream-latest]").getByText("前十明星候选页做完了").waitFor();
     await assertNoOverflow(page);
     await page.getByPlaceholder("Search threads…").scrollIntoViewIfNeeded();
-    await page.locator('[data-deliverable-group="inProgress"]').evaluate((el) => el.closest("[data-scroll-viewport]").scrollTo(0, 0));
+    await page.locator('[data-deliverable-group="live"]').evaluate((el) => el.closest("[data-scroll-viewport]").scrollTo(0, 0));
     await page.mouse.move(0, 0);
     await page.waitForTimeout(4200);
     await page.screenshot({ path: join(out, "desktop-deliverables.png") });
@@ -1672,9 +1879,8 @@ try {
     await page.locator('[data-stream-card="BETA-DOCS"]').getByText("整理 README 的安装段落").waitFor();
     await page.getByLabel("Clear search").click();
     await histCard.locator("[data-stream-latest]").getByText("前十明星候选页做完了").waitFor();
-    // Expanding the folded section reveals BETA-DOCS and long body expand still works.
-    await page.locator('[data-group-toggle="queued"]').click();
-    await page.locator('[data-stream-card="BETA-DOCS"]').getByText("整理 README 的安装段落").waitFor();
+    // BETA-DOCS is a fresh Unverified row: unfolding it shows the card and its long body expand still works.
+    await page.locator('[data-compact-row="BETA-DOCS"]').getByText("整理 README 的安装段落").waitFor();
     await page.locator('[data-compact-row="BETA-DOCS"]').click();
     await page.locator('[data-stream-card="BETA-DOCS"]').getByRole("button", { name: /^Show more/ }).click();
     await page.locator('[data-stream-card="BETA-DOCS"]').getByText("结尾").waitFor();
@@ -1720,7 +1926,9 @@ try {
     await page.screenshot({ path: join(out, "desktop-light-worker-gui.png") });
     await page.getByLabel("Back to Chat").click();
   });
+};
 
+scenes.sizes = async () => {
   // 1280×800 MacBook laptop viewport: 3 columns, zero overflow, single-line status, long options & Threads checks.
   const lap1280 = await open({ viewport: { width: 1280, height: 800 }, colorScheme: "dark", theme: "dark" });
   await step("1280×800 dark: 3 columns, long pending options, and Threads pass geometric checks", async () => {
@@ -1730,7 +1938,6 @@ try {
     await assertSingleLineChrome(lap1280);
     await assertLongDecisionGeometry(lap1280, "WEB-GPU");
     await lap1280.getByRole("tab", { name: /Threads/ }).click();
-    await lap1280.locator('[data-group-toggle="recent"]').click(); // Recent starts folded
     await lap1280.locator('[data-stream-card="WEB-HIST"]').waitFor();
     await assertNoOverflow(lap1280);
     await assertSingleLineChrome(lap1280);
@@ -1752,7 +1959,6 @@ try {
   });
   await step("1080×900 dark Threads: search box, 5-row groups, pin link and Quote strictly inside the right column", async () => {
     await lapDark.getByRole("tab", { name: /Threads/ }).click();
-    await lapDark.locator('[data-group-toggle="recent"]').click(); // Recent starts folded
     await lapDark.getByPlaceholder("Search threads…").waitFor();
     await lapDark.locator('[data-compact-row="WEB-HIST"]').click();
     await lapDark.locator('[data-stream-card="WEB-HIST"] [data-cite]').waitFor();
@@ -1785,7 +1991,6 @@ try {
     await lapLight.waitForTimeout(300); // past the fades
     await lapLight.screenshot({ path: join(out, "laptop-1080-light-pending.png") });
     await lapLight.getByRole("tab", { name: /Threads/ }).click();
-    await lapLight.locator('[data-group-toggle="recent"]').click(); // Recent starts folded
     await lapLight.locator('[data-stream-card="WEB-HIST"]').waitFor();
     await assertNoOverflow(lapLight);
     await lapLight.waitForTimeout(300); // past the fades
@@ -1827,7 +2032,22 @@ try {
       await p.waitForTimeout(300); // past the fades
       if (w === 320) await p.screenshot({ path: join(out, "phone-320-inbox.png") });
       await p.getByRole("tab", { name: /Threads/ }).click();
-      await p.locator('[data-deliverable-group="inProgress"]').waitFor();
+      await p.locator('[data-deliverable-group="live"]').waitFor();
+      if (w === 375) { // a phone has no middle column: the gone @t3 stays a label and reads no terminal
+        const verified = p.locator('[data-deliverable-group="verified"]');
+        await verified.locator('[data-group-toggle="verified"]').click();
+        await verified.locator('[data-compact-row="WEB-API"]').click();
+        const past = verified.locator('[data-stream-card="WEB-API"] [data-card-foot] [data-past-worker]');
+        await past.waitFor();
+        if (await past.evaluate((e) => Boolean(e.closest("button, a")))) throw new Error(w + "px: a gone terminal must not be clickable on a phone");
+        await past.click();
+        await p.waitForTimeout(200);
+        if (await p.locator('[role="dialog"], section[data-worker]').count()) throw new Error(w + "px: the gone @t3 opened a terminal or worker view");
+        await verified.locator('[data-stream-card="WEB-API"] [data-compact-row="WEB-API"]').click();
+        await verified.locator('[data-stream-card="WEB-API"][data-compact="row"]').waitFor();
+        await verified.locator('[data-group-toggle="verified"]').click();
+        await verified.locator("[data-stream-card]").first().waitFor({ state: "detached" });
+      }
       await settle(p);
       await assertNoOverflow(p);
       await assertCardFoot(p);
@@ -1861,6 +2081,10 @@ try {
       await p.close();
     });
   }
+};
+
+scenes.phone = async () => {
+  asked();
   const phone = await open({ viewport: { width: 390, height: 844 }, colorScheme: "light", isMobile: true, hasTouch: true });
   await step("phone 390px: 3 tabs (Chat | Inbox | Threads), Quote jumps back to Chat, zero overflow, long options geometry, drawer, and answers blocked cards", async () => {
     const names = (await phone.getByRole("tab").allInnerTexts()).map((t) => t.replace(/\d+/g, "").trim());
@@ -1900,7 +2124,6 @@ try {
   });
   await step("phone Chat & Threads tabs fit cleanly with zero overflow", async () => {
     await phone.getByRole("tab", { name: /Threads/ }).click();
-    await phone.locator('[data-group-toggle="recent"]').click(); // Recent starts folded
     await phone.locator('[data-stream-card="WEB-HIST"]').waitFor();
     await assertNoOverflow(phone);
     await settle(phone);
@@ -1953,7 +2176,7 @@ try {
     const whole = 'Re [' + hhmm(A1_TS) + '] "O-WEB 进展" — 手机上引用整条';
     await pane.getByText("收到：" + whole).waitFor();
     if (JSON.stringify(sends.at(-1)) !== JSON.stringify(["t1", whole])) throw new Error("phone hc send got " + JSON.stringify(sends.at(-1)));
-    if (/WEB-PATH|loomr okr|example\.com/.test(sends.at(-1)[1])) throw new Error("the long answer was pasted back");
+    if (/WEB-PATH|loomr brief|example\.com/.test(sends.at(-1)[1])) throw new Error("the long answer was pasted back");
     await chip.waitFor({ state: "detached" });
     await selectPhrase(phone, "右侧差 1px");
     await pill.waitFor();
@@ -1998,7 +2221,10 @@ try {
     for (let i = 1; i <= 5; i++) await pane.getByRole("button", { name: "Remove p" + i + ".png" }).click();
     await phone.setViewportSize({ width: 390, height: 844 });
   });
+};
 
+scenes.phoneBar = async () => {
+  orchSend("t1", "手机上接着问");
   await step("phone Chat bar: gone over a lone session (the chat starts at the top), back as Retrying while the feed fails, back with the capsules at 2+, never a project picker", async () => {
     HC_ORCH.terminals = HC.terminals.filter((t) => !["t2", "t2qm", "t11"].includes(t.address)); // alpha keeps t1 and its workers
     await new Promise((r) => setTimeout(r, 1600));
@@ -2045,7 +2271,10 @@ try {
       if (await cut()) throw new Error("Retrying is cut beside the capsules at 320px");
     } finally { feedDown = null; HC_ORCH.terminals = HC.terminals; await p.context().close(); }
   });
+};
 
+scenes.offline = async () => {
+  asked();
   await step("a failing modfeed poll keeps the conversation: no 'Herdr feed unavailable' under it, a quiet Retrying status, Live again after", async () => {
     const p = await open({ viewport: { width: 1440, height: 900 }, colorScheme: "light" }), pane = p.locator('section[aria-label="Lead chat"]');
     await p.locator('[data-chat-mode="herdr"][data-orch="t1"]').waitFor();
@@ -2061,34 +2290,53 @@ try {
     await p.context().close();
   });
 
-  // The Inbox's cards inside the Chat flow. lane(): what the Chat shows; deckInbox(): its Inbox twin.
-  const lane = (p) => p.evaluate(() => {
-    const t = document.querySelector("[data-chat-track]");
-    if (!t) return { ids: "", page: null, height: 0 };
-    const box = t.getBoundingClientRect(), cards = [...t.querySelectorAll("[data-chat-card]")].map((c) => [c, c.getBoundingClientRect()]);
-    const view = cards.filter(([, r]) => r.left >= box.left && r.right <= box.right + 1);
-    return {
-      ids: cards.map(([c]) => c.dataset.chatCard).sort().join(" "), order: cards.map(([c]) => c.dataset.chatCard), current: view.map(([c]) => c.dataset.chatCard).join(" "),
-      page: document.querySelector("[data-chat-page]")?.textContent ?? null, lines: new Set(cards.map(([, r]) => Math.round(r.bottom))).size,
-      height: Math.round(t.closest("[data-chat-pending]").getBoundingClientRect().height), tallest: Math.round(Math.max(...cards.map(([, r]) => r.height))),
-      snap: getComputedStyle(t).scrollSnapType, after: [...document.querySelectorAll('section[aria-label="Lead chat"] [data-row]')].every((r) => r.getBoundingClientRect().bottom <= box.top + 1),
-    };
+  const local = await open({ url: baseLocal, viewport: { width: 1440, height: 900 }, colorScheme: "light" });
+  await step("no live Herdr orchestrator: Chat falls back to the local /api/chat/* session (claude|agy + New, history, streamed echo)", async () => {
+    await local.locator('[data-chat-mode="local"]').waitFor();
+    await local.getByRole("radiogroup", { name: "Lead agent" }).waitFor();
+    await local.getByRole("button", { name: "New" }).waitFor();
+    await local.getByText("O-WEB 进展").waitFor();
+    if (await local.getByRole("radiogroup", { name: "Live agents" }).count()) throw new Error("orchestrator capsules shown without one");
+    const before = sends.length;
+    await local.getByLabel("Ask Lead").fill("回退模式还在吗？");
+    await local.keyboard.press("Enter");
+    await local.getByText("echo: 回退模式还在吗？").waitFor();
+    if (sends.length !== before) throw new Error("fallback chat reached hc send");
+    await assertNoOverflow(local);
+    await local.mouse.move(0, 0);
+    await local.screenshot({ path: join(out, "desktop-fallback-chat.png") });
   });
-  const laneIs = async (p, want, what) => {
-    const end = Date.now() + 8000;
-    let l;
-    do { l = await lane(p); if (Object.entries(want).every(([k, v]) => l[k] === v)) return l; await p.waitForTimeout(50); } while (Date.now() < end);
-    throw new Error(what + ": " + JSON.stringify(l) + ", want " + JSON.stringify(want));
-  };
-  const deckInbox = (p) => p.locator("[data-pending-card]").evaluateAll((els) => els.map((e) => e.dataset.pendingCard).sort().join(" "));
-  // A finger drags the card in view: dx < 0 brings the next one. Chromium gets a real touch gesture; WebKit has none to synthesize.
-  const swipe = async (p, dx) => {
-    const b = await p.locator("[data-chat-track]").boundingBox();
-    if (onWebkit) return p.locator("[data-chat-track]").evaluate((t, d) => t.scrollBy({ left: -Math.sign(d) * (t.firstElementChild.offsetWidth + 12), behavior: "smooth" }), dx);
-    const cdp = await p.context().newCDPSession(p);
-    await cdp.send("Input.synthesizeScrollGesture", { x: Math.round(b.x + b.width / 2), y: Math.round(b.y + b.height - 80), xDistance: dx, yDistance: 0, gestureSourceType: "touch", speed: 900 });
-    await cdp.detach();
-  };
+  await step("phone, local /api/chat/* session: the bar keeps claude | agy and New, a lost stream reads Reconnecting, whole at 320px, no project picker", async () => {
+    const p = await open({ url: baseLocal, viewport: { width: 390, height: 844 }, colorScheme: "light", isMobile: true, hasTouch: true });
+    const bar = p.locator('section[aria-label="Lead chat"] [data-chat-bar]');
+    const whole = async (when) => {
+      if (await p.getByLabel("Project", { exact: true }).count()) throw new Error(when + ": a project picker on the phone");
+      const bad = await bar.evaluate((el) => { const rs = [...el.querySelectorAll("button, [data-chat-status]")].map((b) => b.getBoundingClientRect()).filter((r) => r.width > 0); return el.scrollWidth > el.clientWidth + 1 || rs.some((r, i) => r.right > innerWidth || (i && r.left < rs[i - 1].right - 1)); });
+      if (bad) throw new Error(when + ": the bar's controls are cut or overlap");
+      await assertNoOverflow(p); await assertInkOnly(p, when); await assertAllWhite(p, when);
+    };
+    await p.getByRole("tab", { name: /Chat/ }).click();
+    await p.locator('[data-chat-mode="local"]').waitFor();
+    await bar.getByRole("radio", { name: "claude" }).waitFor();
+    await bar.getByRole("radio", { name: "agy" }).click();
+    await p.getByRole("dialog").getByText("Switch to agy?").waitFor();
+    await p.getByRole("button", { name: "Cancel" }).click();
+    await bar.getByRole("button", { name: "New" }).click();
+    await p.getByRole("dialog").getByText("New session?").waitFor();
+    await p.getByRole("button", { name: "Cancel" }).click();
+    await p.getByRole("dialog").waitFor({ state: "detached" });
+    await whole("390 local");
+    await p.screenshot({ path: join(out, "phone-fallback-chat.png") });
+    // A stream that never opens, without the browser's own network error in the console.
+    await p.addInitScript(() => { window.EventSource = class { static CLOSED = 2; readyState = 0; constructor() { setTimeout(() => this.onerror?.(), 50); } close() {} }; });
+    await p.reload();
+    await bar.locator("[data-chat-status]", { hasText: "Reconnecting" }).waitFor();
+    for (const w of [390, 320]) { await p.setViewportSize({ width: w, height: 844 }); await whole(w + " local reconnecting"); }
+    await p.context().close();
+  });
+};
+
+scenes.deckPhone = async () => {
   for (const w of [390, 375, 320]) {
     await step(`Chat pending cards, phone ${w}px: three sit side by side at one card's height after the last message, a swipe snaps to the next with the page and the chat still, zero overflow, white paper, no blue`, async () => {
       const p = await open({ url: baseDeck, viewport: { width: w, height: w === 320 ? 640 : 844 }, colorScheme: "light", isMobile: true, hasTouch: true });
@@ -2123,6 +2371,9 @@ try {
       await p.context().close();
     });
   }
+};
+
+scenes.deck = async () => {
   const deck = await open({ url: baseDeck, viewport: { width: 1440, height: 900 }, colorScheme: "light" });
   const card = (t) => deck.locator('[data-chat-card="' + t + '"]');
   await step("Chat pending cards, desktop: only the chat's own project, the pager walks them, zero overflow from 1440 to 1040px, white paper, no blue", async () => {
@@ -2187,6 +2438,13 @@ try {
     await laneIs(deck, { ids: "WEB-DIST WEB-GPU", page: "1 / 2" }, "after a typed reply");
     if ((await deckInbox(deck)) !== "WEB-DIST WEB-GPU") throw new Error("the Inbox after a typed reply lists " + (await deckInbox(deck)));
   });
+  await deck.context().close();
+};
+
+scenes.deckConfirm = async () => {
+  await feed(["reply", "WEB-NAME", "--kind", "decision", "--role", "human", "就叫工作台"], "", deckEnv, execDeck);
+  const deck = await open({ url: baseDeck, viewport: { width: 1440, height: 900 }, colorScheme: "light" });
+  const card = (t) => deck.locator('[data-chat-card="' + t + '"]');
   await step("Chat pending cards: nothing is picked at first, a pick sends nothing, Confirm sends the last pick; a confirmed card leaves Chat and Inbox before the reply returns, also when the Inbox is scoped elsewhere; a failed send brings it back; the last one settled by the orchestrator leaves no trace", async () => {
     // The Chat stays on alpha while the Inbox is scoped to beta: the optimistic hold must still know alpha's threads.
     await deck.evaluate(() => { localStorage.setItem("loomr.repo", "beta"); localStorage.setItem("loomr.chat.repo", "alpha"); });
@@ -2237,14 +2495,15 @@ try {
     await deck.reload();
     await laneIs(deck, { ids: "WEB-GPU" }, "after a reload");
     if ((await deckInbox(deck)) !== "BETA-ASK WEB-GPU") throw new Error("the Inbox after the answer lists " + (await deckInbox(deck)));
-    // A pick outlives a poll, but never the question it was made for: the same options asked again start unpicked.
-    const polled = () => deck.waitForResponse((r) => r.url().includes("/api/state") && r.status() === 200);
+    // A pick outlives a new state, but never the question it was made for: the same options asked again start unpicked.
+    // `arrives` is the state that carries the event itself, so an earlier one still on its way cannot pass for it.
+    const arrives = (body) => deck.waitForResponse(async (r) => new URL(r.url()).pathname === "/api/state" && r.status() === 200 && (await r.json()).events["WEB-GPU"]?.at(-1).body === body);
     await card("WEB-GPU").locator('[data-recommended="true"]').click();
-    let next = polled();
+    let next = arrives("still waiting");
     await feed(["reply", "WEB-GPU", "--kind", "progress", "-"], "still waiting", deckEnv, execDeck);
     await next; await deck.waitForTimeout(200);
-    await picksAre(card("WEB-GPU"), LONG_OPT_B, "a pick after a poll");
-    next = polled();
+    await picksAre(card("WEB-GPU"), LONG_OPT_B, "a pick after a new state");
+    next = arrives("asked again");
     await feed(["reply", "WEB-GPU", "--kind", "blocked", "--blocked-kind", "awaiting_approval", "--option", LONG_OPT_A, "--option", LONG_OPT_B, "--recommend", LONG_OPT_B, "-"], "asked again", deckEnv, execDeck);
     await next; await deck.waitForTimeout(200);
     await picksAre(card("WEB-GPU"), null, "the question asked again");
@@ -2255,60 +2514,206 @@ try {
     await assertNoOverflow(deck);
     await deck.context().close();
   });
+};
 
-  const local = await open({ url: baseLocal, viewport: { width: 1440, height: 900 }, colorScheme: "light" });
-  await step("no live Herdr orchestrator: Chat falls back to the local /api/chat/* session (claude|agy + New, history, streamed echo)", async () => {
-    await local.locator('[data-chat-mode="local"]').waitFor();
-    await local.getByRole("radiogroup", { name: "Lead agent" }).waitFor();
-    await local.getByRole("button", { name: "New" }).waitFor();
-    await local.getByText("O-WEB 进展").waitFor();
-    if (await local.getByRole("radiogroup", { name: "Live agents" }).count()) throw new Error("orchestrator capsules shown without one");
-    const before = sends.length;
-    await local.getByLabel("Ask Lead").fill("回退模式还在吗？");
-    await local.keyboard.press("Enter");
-    await local.getByText("echo: 回退模式还在吗？").waitFor();
-    if (sends.length !== before) throw new Error("fallback chat reached hc send");
-    await assertNoOverflow(local);
-    await local.mouse.move(0, 0);
-    await local.screenshot({ path: join(out, "desktop-fallback-chat.png") });
+scenes.cards = async () => {
+  const page = await open({ url: baseCards, viewport: { width: 1440, height: 900 }, colorScheme: "light" });
+  const pane = page.locator('section[aria-label="Lead chat"]'), qcard = pane.locator('[data-lead-card="question"][data-live="true"]');
+  const calls = [];
+  page.on("request", (r) => { const p = new URL(r.url()).pathname; if (/^\/api\/orch\/(card|answer|approve)$/.test(p)) calls.push([r.method(), p, r.postDataJSON?.() ?? null]); });
+  await step("Lead question card: a pending ask_question row renders as an interactive card (one question at a time, Recommended, details, own answer), a settled one as question → answer", async () => {
+    await page.locator('[data-chat-mode="herdr"][data-orch="t1"]').waitFor();
+    await qcard.waitFor();
+    if ((await qcard.locator("[data-lead-question]").innerText()).trim() !== CARD_Q.questions[0].text) throw new Error("first question reads " + (await qcard.locator("[data-lead-question]").innerText()));
+    const opts = await qcard.locator("[data-lead-option]").evaluateAll((els) => els.map((e) => e.getAttribute("role") + ":" + e.getAttribute("aria-checked") + ":" + e.innerText.replace(/\s+/g, " ").trim()));
+    same(opts, ["radio:false:提交产物 Recommended 部署时不再现场构建", "radio:false:只提交源码"], "question 1 options");
+    if (!(await qcard.locator(".kick").innerText()).includes("Question 1 of 2")) throw new Error("no 'Question 1 of 2' in " + (await qcard.locator(".kick").innerText()));
+    if (!(await qcard.locator("[data-lead-next]").isDisabled())) throw new Error("Next is on before question 1 has an answer");
+    if (await qcard.locator("[data-lead-send]").count()) throw new Error("Send shows on question 1 of 2");
+    const settled = pane.locator('[data-row="question"][data-state="answered"]');
+    if ((await settled.innerText()).replace(/\s+/g, " ").trim() !== "合到哪个分支？ → main") throw new Error("settled question reads " + (await settled.innerText()));
+    if (!calls.some(([m, p]) => m === "GET" && p === "/api/orch/card")) throw new Error("the card was never read: " + JSON.stringify(calls));
+    await assertNoOverflow(page);
+    await page.mouse.move(0, 0);
+    await page.screenshot({ path: join(out, "desktop-lead-question-card.png") });
   });
-  await step("phone, local /api/chat/* session: the bar keeps claude | agy and New, a lost stream reads Reconnecting, whole at 320px, no project picker", async () => {
-    const p = await open({ url: baseLocal, viewport: { width: 390, height: 844 }, colorScheme: "light", isMobile: true, hasTouch: true });
-    const bar = p.locator('section[aria-label="Lead chat"] [data-chat-bar]');
-    const whole = async (when) => {
-      if (await p.getByLabel("Project", { exact: true }).count()) throw new Error(when + ": a project picker on the phone");
-      const bad = await bar.evaluate((el) => { const rs = [...el.querySelectorAll("button, [data-chat-status]")].map((b) => b.getBoundingClientRect()).filter((r) => r.width > 0); return el.scrollWidth > el.clientWidth + 1 || rs.some((r, i) => r.right > innerWidth || (i && r.left < rs[i - 1].right - 1)); });
-      if (bad) throw new Error(when + ": the bar's controls are cut or overlap");
-      await assertNoOverflow(p); await assertInkOnly(p, when); await assertAllWhite(p, when);
+  await step("Lead question card: a single pick goes on, many picks toggle, Back keeps them, Send answer posts /api/orch/answer once and the card turns answered", async () => {
+    await qcard.locator('[data-lead-option="0-1"]').click();
+    await qcard.locator('[data-lead-question]').getByText(CARD_Q.questions[1].text).waitFor();
+    const boxes = await qcard.locator("[data-lead-option]").evaluateAll((els) => els.map((e) => e.getAttribute("role")));
+    same(boxes, ["checkbox", "checkbox", "checkbox"], "question 2 is many-choice");
+    if (!(await qcard.locator("[data-lead-send]").isDisabled())) throw new Error("Send is on before question 2 has an answer");
+    for (const o of ["1-0", "1-2", "1-1", "1-1"]) await qcard.locator('[data-lead-option="' + o + '"]').click();
+    same(await qcard.locator("[data-lead-option]").evaluateAll((els) => els.map((e) => e.getAttribute("aria-checked"))), ["true", "false", "true"], "toggled picks");
+    await qcard.locator("[data-lead-back]").click();
+    same(await qcard.locator("[data-lead-option]").evaluateAll((els) => els.map((e) => e.getAttribute("aria-checked"))), ["false", "true"], "question 1 keeps its pick");
+    await qcard.locator('[data-lead-dot="1"]').click();
+    await qcard.locator("[data-lead-other]").fill("再加一次 lint");
+    await assertNoOverflow(page);
+    await page.screenshot({ path: join(out, "desktop-lead-question-picked.png") });
+    await qcard.locator("[data-lead-send]").click();
+    await pane.locator('[data-row="question"][data-state="answered"]').nth(1).waitFor();
+    same(cardLog.answers, [["toolu_q", [{ picks: [1] }, { picks: [0, 2], other: "再加一次 lint" }]]], "answer sent to the helper");
+    same(calls.filter(([, p]) => p === "/api/orch/answer").map(([m, , b]) => [m, b]), [["POST", { terminal: "t1", request: "toolu_q", answers: [{ picks: [1] }, { picks: [0, 2], other: "再加一次 lint" }] }]], "one POST /api/orch/answer");
+    const said = (await pane.locator('[data-row="question"][data-state="answered"]').nth(1).innerText()).replace(/\s+/g, " ");
+    if (!said.includes("→ 只提交源码") || !said.includes("→ bun test, harness check")) throw new Error("answered card reads " + said);
+    if (await pane.locator('[data-lead-card="question"]').count()) throw new Error("the question card stayed after the answer");
+  });
+  await step("Lead approval card: a pending perm the helper calls an approval shows its command, a 'changed' outcome stays as a note, Allow once posts /api/orch/approve and the row settles", async () => {
+    const acard = pane.locator('[data-lead-card="approval"]');
+    await acard.waitFor();
+    if ((await acard.locator("[data-lead-command]").innerText()).trim() !== CARD_P.command) throw new Error("command reads " + (await acard.locator("[data-lead-command]").innerText()));
+    await assertNoOverflow(page);
+    await page.screenshot({ path: join(out, "desktop-lead-approval-card.png") });
+    cardLog.says.push({ result: "changed", message: "It changed on screen: another prompt is up." });
+    await acard.locator("[data-lead-allow]").click();
+    await acard.locator("[data-lead-note]").getByText("It changed on screen: another prompt is up.").waitFor();
+    if (cardLog.approves.length) throw new Error("a 'changed' approve moved the log");
+    await acard.locator("[data-lead-allow]").click();
+    await pane.locator('[data-row="perm"][data-state="resolved"]').waitFor();
+    await pane.getByText("产物已重建，准备合并。").waitFor();
+    same(cardLog.approves, [["toolu_p", "allow"]], "approve sent to the helper");
+    same(calls.filter(([, p]) => p === "/api/orch/approve").map(([, , b]) => b), [{ terminal: "t1", request: "toolu_p", allow: true }, { terminal: "t1", request: "toolu_p", allow: true }], "two POST /api/orch/approve");
+    if (await pane.locator("[data-lead-card]").count()) throw new Error("a card is left after the approval");
+    const reads = calls.filter(([, p]) => p === "/api/orch/card").length;
+    await page.waitForTimeout(2600);
+    if (calls.filter(([, p]) => p === "/api/orch/card").length !== reads) throw new Error("the card is still polled while nothing waits");
+    await assertNoOverflow(page);
+  });
+  await page.context().close();
+  cardsReset();
+  const phone = await open({ url: baseCards, viewport: { width: 320, height: 640 }, colorScheme: "dark", theme: "dark", isMobile: true, hasTouch: true });
+  await step("phone 320px: the question and approval cards fit with zero overflow, their buttons whole", async () => {
+    await phone.getByRole("tab", { name: /Chat/ }).click();
+    const card = phone.locator('section[aria-label="Lead chat"] [data-lead-card="question"][data-live="true"]');
+    await card.waitFor();
+    const fits = async (sel) => {
+      await assertNoOverflow(phone);
+      const bad = await phone.locator(sel).evaluate((el) => {
+        const r = el.getBoundingClientRect(), out = [];
+        if (r.right > innerWidth + 0.5 || r.left < -0.5) out.push("card " + Math.round(r.left) + ".." + Math.round(r.right));
+        if (el.scrollWidth > el.clientWidth + 1) out.push("card scrolls " + el.scrollWidth + " > " + el.clientWidth);
+        for (const b of el.querySelectorAll("button, input, pre")) { const x = b.getBoundingClientRect(); if (x.width && (x.right > r.right + 0.5 || x.left < r.left - 0.5)) out.push((b.dataset.leadOption ?? b.tagName) + " past the card"); }
+        for (const b of el.querySelectorAll(".confirm, .btn-soft")) if (b.getBoundingClientRect().height > 40) out.push("button wrapped: " + b.innerText);
+        return out;
+      });
+      if (bad.length) throw new Error(bad.join("; "));
     };
-    await p.getByRole("tab", { name: /Chat/ }).click();
-    await p.locator('[data-chat-mode="local"]').waitFor();
-    await bar.getByRole("radio", { name: "claude" }).waitFor();
-    await bar.getByRole("radio", { name: "agy" }).click();
-    await p.getByRole("dialog").getByText("Switch to agy?").waitFor();
-    await p.getByRole("button", { name: "Cancel" }).click();
-    await bar.getByRole("button", { name: "New" }).click();
-    await p.getByRole("dialog").getByText("New session?").waitFor();
-    await p.getByRole("button", { name: "Cancel" }).click();
-    await p.getByRole("dialog").waitFor({ state: "detached" });
-    await whole("390 local");
-    await p.screenshot({ path: join(out, "phone-fallback-chat.png") });
-    // A stream that never opens, without the browser's own network error in the console.
-    await p.addInitScript(() => { window.EventSource = class { static CLOSED = 2; readyState = 0; constructor() { setTimeout(() => this.onerror?.(), 50); } close() {} }; });
-    await p.reload();
-    await bar.locator("[data-chat-status]", { hasText: "Reconnecting" }).waitFor();
-    for (const w of [390, 320]) { await p.setViewportSize({ width: w, height: 844 }); await whole(w + " local reconnecting"); }
-    await p.context().close();
+    await card.locator('[data-lead-option="0-0"]').click();
+    await card.locator('[data-lead-option="1-2"]').click();
+    same(await card.locator("[data-lead-option]").evaluateAll((els) => els.map((e) => e.getAttribute("aria-checked"))), ["false", "false", "true"], "phone picks");
+    await card.locator("[data-lead-send]").scrollIntoViewIfNeeded();
+    await fits('[data-lead-card="question"]');
+    await phone.screenshot({ path: join(out, "phone-320-lead-question-card.png") });
+    await card.locator("[data-lead-send]").click();
+    const acard = phone.locator('[data-lead-card="approval"]');
+    await acard.waitFor();
+    await acard.locator("[data-lead-deny]").scrollIntoViewIfNeeded();
+    await phone.waitForTimeout(300);
+    await fits('[data-lead-card="approval"]');
+    await phone.screenshot({ path: join(out, "phone-320-lead-approval-card.png") });
+    await acard.locator("[data-lead-deny]").click();
+    await phone.locator('[data-row="perm"][data-state="resolved"]').waitFor();
+    same(cardLog.approves.at(-1), ["toolu_p", "deny"], "Deny on the phone");
+    await assertNoOverflow(phone);
   });
+  await phone.context().close();
+};
+
+// Sends race nothing: a send held on one thread leaves every other thread's box and Enter free, an IME's Enter
+// (Safari: keyCode 229) is no send, and a Lead send the feed never echoes turns into a failed bubble with Retry.
+scenes.sends = async () => {
+  const page = await open({ viewport: { width: 1440, height: 900 }, colorScheme: "light" });
+  const ime = (loc) => loc.evaluate((el) => {
+    const e = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    Object.defineProperty(e, "keyCode", { get: () => 229 });
+    return el.dispatchEvent(e);
+  });
+  await step("a send held on one thread leaves another thread's reply box and Enter free; the same thread again says it is still sending", async () => {
+    let letGo;
+    const held = new Promise((r) => (letGo = r)), posted = [], SLOW = "这条先卡在路上";
+    await page.route("**/api/reply", async (route) => {
+      const { thread, text } = route.request().postDataJSON();
+      posted.push([thread, text]);
+      if (text === SLOW) await held;
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, thread, sent: null }) });
+    });
+    await page.locator('[data-terminal="t9"]').click();
+    const w = page.locator('section[data-worker="t9"]'), composer = w.getByLabel("Message claude-web-ui");
+    await composer.fill(SLOW);
+    await composer.press("Enter");
+    await page.waitForFunction(() => document.body.innerText.includes("Sending → "));
+    const [slow] = posted.map(([t]) => t);
+    if (!slow) throw new Error("the worker composer posted nothing");
+    await page.locator('[data-pending-card="WEB-GPU"] [data-reply-open]').click();
+    const other = page.getByLabel("Reply to WEB-GPU"), send = page.locator('[data-pending-card="WEB-GPU"] form.reply button[type="submit"]');
+    await other.fill("另一个线程照发");
+    if (await send.isDisabled()) throw new Error("WEB-GPU's Send is off while " + slow + " is sending");
+    await other.press("Enter");
+    await page.getByText(/Delivered → WEB-GPU/).waitFor();
+    same(posted, [[slow, SLOW], ["WEB-GPU", "另一个线程照发"]], "posts while " + slow + " is held");
+    await composer.fill("同一个线程再发");
+    await composer.press("Enter");
+    await page.getByText("Still sending the last message → " + slow).waitFor();
+    if (posted.length !== 2) throw new Error("a second send to " + slow + " went out while the first was on its way");
+    letGo();
+    await page.getByText("Delivered → " + slow + " · logged as your reply").waitFor();
+    await page.unroute("**/api/reply");
+    await page.getByLabel("Back to Chat").click();
+    await page.getByLabel("Ask Lead").waitFor();
+  });
+  await step("Safari IME: an Enter with keyCode 229 neither sends from Ask Lead nor submits a reply box", async () => {
+    const ask = page.getByLabel("Ask Lead"), n = sends.length;
+    await ask.fill("输入法还在选字");
+    await ime(ask);
+    await page.waitForTimeout(400);
+    if ((await ask.inputValue()) !== "输入法还在选字") throw new Error("Ask Lead sent on an IME Enter: composer holds " + JSON.stringify(await ask.inputValue()));
+    if (sends.length !== n) throw new Error("an IME Enter reached the Lead: " + JSON.stringify(sends.slice(n)));
+    await ask.fill("");
+    await page.locator('[data-pending-card="WEB-DIST"] [data-reply-open]').click();
+    const box = page.getByLabel("Reply to WEB-DIST");
+    await box.fill("选字中");
+    if (await ime(box)) throw new Error("the reply box let an IME Enter through (keydown not cancelled)");
+    if ((await box.inputValue()) !== "选字中") throw new Error("the reply box lost its text on an IME Enter");
+  });
+  await page.context().close();
+  const clocked = await open({ viewport: { width: 1440, height: 900 }, colorScheme: "light", before: (p) => p.clock.install() });
+  await step("a Lead send the feed never echoes turns failed after PENDING_TTL_MS: Not confirmed, with Retry that delivers it", async () => {
+    const pane = clocked.locator('section[aria-label="Lead chat"]'), text = "这条发出去没有回声";
+    await clocked.route("**/api/orch/send", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, terminal: route.request().postDataJSON().terminal }) }));
+    await clocked.getByLabel("Ask Lead").fill(text);
+    // The echo's clock starts once the send is taken, and the poll that follows it comes after: wait for both.
+    const taken = clocked.waitForResponse((r) => r.url().includes("/api/orch/send")).then(() => clocked.waitForResponse((r) => r.url().includes("/api/orch/feed")));
+    await clocked.keyboard.press("Enter");
+    const bubble = pane.locator('[data-row="user"][data-pending="true"]').filter({ hasText: text });
+    await bubble.waitFor();
+    await taken;
+    await clocked.clock.fastForward(PENDING_TTL_MS - 5000);
+    await clocked.waitForTimeout(300);
+    if (await bubble.locator("[data-send-failed]").count()) throw new Error("failed before PENDING_TTL_MS");
+    await clocked.clock.fastForward(10000);
+    await bubble.locator("[data-send-failed]").waitFor();
+    await bubble.getByText("Not confirmed").waitFor();
+    await clocked.unroute("**/api/orch/send");
+    await bubble.locator("[data-retry]").click();
+    await pane.getByText("收到：" + text).waitFor();
+    await pane.locator("[data-send-failed]").waitFor({ state: "detached" });
+    if (JSON.stringify(sends.at(-1)) !== JSON.stringify(["t1", text])) throw new Error("Retry sent " + JSON.stringify(sends.at(-1)));
+  });
+  await clocked.context().close();
+};
+
+try {
+  if (Object.keys(scenes).join() !== SCENES.join()) throw new Error("SCENES lists " + SCENES + ", the scenes are " + Object.keys(scenes));
+  await scenes[only]();
 } finally {
   await browser.close();
   server.stop(true);
   serverLocal.stop(true);
   serverOrch.stop(true);
   serverDeck.stop(true);
+  serverCards.stop(true);
   await chat.close();
 }
 check("0 console errors and 0 page errors" + (errors.length ? " · " + errors.join(" | ") : ""), errors.length === 0);
-const failed = checks.filter(([, ok]) => !ok).length;
-console.log((failed ? failed + " of " + checks.length + " checks failed" : checks.length + "/" + checks.length + " checks passed") + " · screenshots in " + out);
-process.exit(failed ? 1 : 0);
+report(checks);

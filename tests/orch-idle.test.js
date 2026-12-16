@@ -246,7 +246,7 @@ async function idleFeed() {
   await old(["verify", "--repo", "alpha", "--head", "abcdef1234", "--cmd", "bun test", "--exit", "0"]);
   await old(["post", "--repo", "alpha", "--title", "Gone", "--thread", "WD1"]);
   await old(["withdraw", "WD1", "no"]);
-  await old(["post", "--repo", "alpha", "--title", "O", "--thread", "O2", "--okr"]);
+  await old(["post", "--repo", "alpha", "--title", "O", "--thread", "O2"]);
   await old(["post", "--repo", "alpha", "--title", "KR", "--thread", "K2", "--parent", "O2"]);
   await old(["dispatch", "K2", "--worker", "w2", "--terminal", "t9", "--accept", "go"]);
   await at(30)(["post", "--repo", "beta", "--title", "Parent", "--thread", "P3"]);
@@ -319,7 +319,7 @@ test("serve runs the injected nudge on its interval with a shared nudgedMap and 
   const chat = { watch() {}, running: () => false, ipc: async () => {} };
   const server = serve({ port: 0, env: { FEED_FILE: file }, exec: fakeHc().exec, chat, nudgeEveryMs: 15, nudge: async (o) => { calls.push(o); return 0; } });
   servers.push(server);
-  await Bun.sleep(80);
+  for (let i = 0; i < 200 && calls.length < 2; i++) await Bun.sleep(10);
   expect(calls.length).toBeGreaterThan(1);
   expect(calls[0]).toMatchObject({ file, chat });
   expect(calls[1].nudgedMap).toBe(calls[0].nudgedMap);

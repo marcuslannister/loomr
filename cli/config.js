@@ -1,14 +1,19 @@
 // Which agent CLI and model the lead and the workers run. Highest first: flags, environment, the config file, then the
-// first agent CLI on PATH. Only lead, post|dispatch --launch and config read the file, so a broken one stops nothing else.
+// first agent CLI on PATH. Only lead, post|dispatch --launch, decide and config read the file, so a broken one stops
+// nothing else. The optional decision model (decision.*, cli/decide.js) is read loosely: whatever is wrong with it turns
+// it off, never the lead or a launch.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { Exit } from "./feed.js";
+import { PROVIDER_NAMES, decisionSettings } from "./decide.js";
 
 export const ROLES = {
   lead: { order: ["agy", "claude", "codex", "pi"], agentEnv: ["LOOMR_LEAD_AGENT", "LOOMR_ORCH_AGENT"], modelEnv: ["LOOMR_LEAD_MODEL"] },
   worker: { order: ["claude", "codex", "agy", "pi"], agentEnv: ["LOOMR_WORKER_AGENT"], modelEnv: ["LOOMR_WORKER_MODEL"] },
 };
-const AGENTS = ROLES.lead.order, KEY = /^(lead|worker)\.(agent|model)$/;
+const AGENTS = ROLES.lead.order;
+const FIELDS_OF = { lead: ["agent", "model"], worker: ["agent", "model"], decision: ["provider", "light_model", "heavy_model"] };
+export const CONFIG_KEYS = Object.entries(FIELDS_OF).flatMap(([role, fields]) => fields.map((f) => role + "." + f));
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const bad = (m) => { throw new Exit(2, m); };
 
@@ -68,18 +73,33 @@ export function checkModel({ agent, model, modelFrom }) {
 export function configView(env) {
   const path = configPath(env), config = readConfig(path);
   const roles = Object.keys(ROLES).map((role) => { const r = resolveAgent(role, { env, config }); return [role, { ...r, problem: AGENTS.includes(r.agent) ? modelMismatch(r.agent, r.model) : `unknown agent "${r.agent}": pick ${AGENTS.join("|")}` }]; });
-  return { ...Object.fromEntries(roles), path, installed: onPath(env) };
+  const view = Object.fromEntries(roles);
+  return { ...view, decision: decisionView(env, config, path, view.worker.agent), path, installed: onPath(env) };
 }
+// What --launch routing would do. routes: both tiers set and the provider active; problems: what keeps it from routing.
+function decisionView(env, config, path, workerAgent) {
+  const { active, provider, from, keyEnv, light_model, heavy_model, reason } = decisionSettings(env, config, path);
+  const problems = [...(provider && provider !== "off" && !active ? [reason] : []),
+    ...(active && !(light_model && heavy_model) ? ["--launch routing needs both decision.light_model and decision.heavy_model"] : []),
+    ...[light_model, heavy_model].map((m) => modelMismatch(workerAgent, m)).filter(Boolean).map((p) => "routing skips it: " + p)];
+  return { provider, from, active, keyEnv, light_model, heavy_model, routes: active && Boolean(light_model && heavy_model), problems };
+}
+// The decision line shows only once something about it is set: without one, nothing changes.
 export function formatConfig(view) {
   const line = (role, r) => `${role.padEnd(7)}${r.agent} (${r.agentFrom}) · model ${r.model ? `${r.model} (${r.modelFrom})` : role === "worker" && r.agent === "claude" ? "unset: claude workers need --model or worker.model" : `${r.agent}'s own default`}\n` + (r.problem ? `  ! ${r.problem}\n` : "");
-  return Object.keys(ROLES).map((role) => line(role, view[role])).join("") + `file   ${view.path}\nPATH   ${view.installed.join(", ") || "no agent CLI found"}\n`;
+  const d = view.decision, tiers = `light ${d.light_model ?? "unset"} · heavy ${d.heavy_model ?? "unset"}`;
+  const decision = !d.provider && !d.light_model && !d.heavy_model ? ""
+    : `decision ${d.provider ? `${d.provider} (${d.from})` : "unset"} · ${d.active ? "on" : "off, the agent decides itself"} · ${tiers}${d.routes ? " · --launch without --model routes by task" : ""}\n` + d.problems.map((p) => `  ! ${p}\n`).join("");
+  return Object.keys(ROLES).map((role) => line(role, view[role])).join("") + decision + `file   ${view.path}\nPATH   ${view.installed.join(", ") || "no agent CLI found"}\n`;
 }
 
 // Writes one key and keeps the rest of the file; "" clears it. A new agent drops the model that was set for the old one.
 export function setConfig(env, key, value) {
-  const [, role, field] = KEY.exec(key) ?? bad("config set takes lead.agent, lead.model, worker.agent or worker.model, not " + key);
+  if (!CONFIG_KEYS.includes(key)) bad("config set takes " + CONFIG_KEYS.join(", ") + ", not " + key);
+  const [role, field] = key.split(".");
   if (field === "agent" && value && !AGENTS.includes(value)) bad(`${key} must be ${AGENTS.join("|")}`);
-  const path = configPath(env), data = readConfig(path), old = data[role] ?? {}, next = { ...old, [field]: value };
+  if (field === "provider" && value && !PROVIDER_NAMES.includes(value)) bad(`${key} must be ${PROVIDER_NAMES.join("|")}, or "" to turn the decision model off`);
+  const path = configPath(env), data = readConfig(path), old = isObj(data[role]) ? data[role] : {}, next = { ...old, [field]: value };
   if (!value) delete next[field];
   const dropped = field === "agent" && old.agent !== next.agent && old.model && (old.agent || modelMismatch(value, old.model)) ? old.model : null;
   if (dropped) delete next.model;

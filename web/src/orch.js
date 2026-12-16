@@ -56,11 +56,29 @@ const userIds = (rows, text) => rows.filter((r) => r.k === "user" && norm(r.text
 const allUserIds = (rows) => rows.filter((r) => r.k === "user").map((r) => r.id);
 export const pendingOf = (rows, text, now = Date.now(), files = []) => ({ id: "local-" + now + "-" + Math.random().toString(36).slice(2, 7), text: norm(text), at: now,
   ...(files.length ? { files: files.map((f) => ({ path: f.path, url: f.url })), before: allUserIds(rows) } : { before: userIds(rows, norm(text)) }) });
-export const settled = (p, rows, now = Date.now()) => now - p.at > PENDING_TTL_MS || (p.files?.length ? allUserIds(rows) : userIds(rows, p.text)).some((id) => !p.before.includes(id));
-// A failed send stays (its bubble carries Retry) until it is retried or dropped; the rest leave once the feed echoes them.
-export const prunePending = (pending, rows, now = Date.now()) => pending.filter((p) => p.failed || !settled(p, rows, now));
+// Settled: the feed has a user row for it that was not there before the send.
+export const settled = (p, rows) => (p.files?.length ? allUserIds(rows) : userIds(rows, p.text)).some((id) => !p.before.includes(id));
+// What a send the feed never echoed says: it may or may not be in the agent's box, so a Retry must be the person's call.
+export const NO_ECHO = "No echo in the agent's chat after " + PENDING_TTL_MS / 60_000 + " min. Look at its terminal before you retry";
+// A send leaves once the feed echoes it. A failed one stays (its bubble carries Retry) until it is retried or dropped, and so
+// does one with no echo after PENDING_TTL_MS: it turns failed (unconfirmed), never silently gone, and still leaves if its
+// echo comes late. The same array back when nothing changed.
+export const prunePending = (pending, rows, now = Date.now()) => {
+  let changed = false;
+  const out = [];
+  for (const p of pending) {
+    if ((!p.failed || p.unconfirmed) && settled(p, rows)) { changed = true; continue; }
+    if (!p.failed && now - p.at > PENDING_TTL_MS) { changed = true; out.push({ ...p, failed: true, unconfirmed: true, error: NO_ECHO }); continue; }
+    out.push(p);
+  }
+  return changed ? out : pending;
+};
 // Feed rows, then the sends the lead has not echoed yet as soft user bubbles.
-export const withPending = (rows, pending) => [...rows, ...pending.map((p) => ({ id: p.id, k: "user", text: p.text, pending: true, ...(p.failed ? { failed: true, error: p.error ?? "" } : {}), ...(p.files?.length ? { pics: p.files.map((f) => ({ url: f.url, view: f.url, file: f.path, paste: true })) } : {}) }))];
+export const withPending = (rows, pending) => [...rows, ...pending.map((p) => ({ id: p.id, k: "user", text: p.text, pending: true, ...(p.failed ? { failed: true, error: p.error ?? "", ...(p.unconfirmed ? { unconfirmed: true } : {}) } : {}), ...(p.files?.length ? { pics: p.files.map((f) => ({ url: f.url, view: f.url, file: f.path, paste: true })) } : {}) }))];
+
+// An Enter that only ends an IME composition (a Chinese or Japanese candidate picked) must not send. Safari reports that
+// Enter after compositionend, with isComposing false but keyCode 229, so both are checked.
+export const composing = (e) => Boolean(e?.isComposing || e?.keyCode === 229);
 
 // ── Pictures ── (same limits as the server's /api/orch/upload)
 export const UPLOAD_MAX = 10 * 1024 * 1024, ATTACH_MAX = 10, PICS_SHOWN = 6;

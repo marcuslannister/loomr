@@ -8,7 +8,7 @@ import { agent, space } from "./fixtures.mjs";
 import { feed, older, newer, search, resources, send, newConversation, cachePath, sidecarPath } from "../../mods/loomr/sidecar.js";
 import { ChatView } from "../../mods/loomr/chat.js";
 import { KEY_CONFIG } from "../../mods/loomr/config.js";
-import { agyLogPath } from "../../mods/loomr/agylog.js";
+import { agyLogPath, findAgyLog, patchCache } from "../../mods/loomr/agylog.js";
 
 const ID = "94627d3e-d594-4a13-be70-158fa04ae090", LOG = agyLogPath("/home/test", ID);
 const SUBS = ["1ab983c9-0000-4000-8000-000000000001", "ec19f707-0000-4000-8000-000000000002"], OLD = "0c37a574-0000-4000-8000-000000000003";
@@ -153,6 +153,39 @@ test("send: the helper's own look loses the log; the text goes out once when the
     assert.equal(done(await send("t1", "hi", [], seen)).result, "changed");
     assert.deepEqual(w.sent, []);
   }
+});
+
+// Herdr names a terminal "hc:t1"; hc and the helper's cache name it "t1".
+test("hc:t1: hc get, the cache entry and the held log all go by the bare terminal", async () => {
+  const exec = async ([cmd, ...args]) => { log.exec.push([cmd, args]); return cmd === "hc" ? jl(info) : cmd === "ls" ? { code: 0, stdout: LOG + "\n" } : { code: 0, stdout: "" }; };
+  assert.equal((await findAgyLog({ terminal: "hc:t1", home: "/home/test", exec })).path, LOG);
+  assert.deepEqual(log.exec.find(([cmd]) => cmd === "hc")[1], ["get", "t1", "--json"]);
+  assert.equal(await findAgyLog({ terminal: "hc:box/t1", home: "/home/test", exec }), null);
+  const was = JSON.stringify({ entries: { t1: { kind: "agy", path: null, pids: [42], process: "42@9" } }, feeds: {} });
+  assert.deepEqual(Object.keys(JSON.parse(patchCache(was, "hc:t1", info, LOG)).entries), ["t1"]);
+  assert.equal(JSON.parse(patchCache(was, "hc:t1", info, LOG)).entries.t1.path, LOG);
+
+  reset(); helper();
+  const a = await feed("hc:t1", null);
+  assert.equal(a.lines.find((l) => l.type === "log").path, LOG);
+  assert.deepEqual(log.exec.find(([cmd]) => cmd === "hc")[1], ["get", "t1", "--json"]);
+  assert.equal(log.writes.length, 1);
+  assert.deepEqual(Object.keys(JSON.parse(fake.readText(cachePath())).entries), ["t1"]);
+  await feed("hc:t1", null);   // found now: one call, no second patch
+  assert.equal(feeds().length, 3);
+  assert.equal(log.writes.length, 1);
+
+  // a rescan lost it again and the cache cannot be patched: the log read before holds for that process
+  reset(); const w = rescanned();
+  assert.equal((await feed("hc:t1", null)).lines.find((l) => l.type === "log").path, LOG);
+  w.stale = true; w.wipe();
+  const held = await feed("hc:t1", null);
+  assert.equal(held.held, true);
+  w.pid = 43; w.wipe();
+  assert.equal((await feed("hc:t1", null)).held, undefined);
+  // the other reads find it again through the bare entry
+  reset(); rescanned();
+  assert.equal((await older("hc:t1", 10, LOG)).lines[0]?.type, "older");
 });
 
 test("chat: a log lost for one poll does not blank the conversation; another process does", async () => {

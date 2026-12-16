@@ -1,7 +1,7 @@
-import { openSync, closeSync, readSync, writeSync, readFileSync, statSync, mkdirSync, existsSync, writeFileSync, renameSync, appendFileSync } from "node:fs";
+import { openSync, closeSync, readSync, writeSync, readFileSync, statSync, mkdirSync, existsSync, writeFileSync, renameSync } from "node:fs";
 import { makeRuntime, runtimeOf, spawnExec } from "./runtime.js";
 import { enqueueNotification, recordRawSend, serveAlive, wasRawSent } from "./notify-queue.js";
-import { pinArtifacts, hrefOf, clip, oneLine, buildOkr, markOf, isLive, isReady, isStale } from "../mods/spec01-panel/panel.js";
+import { pinArtifacts, hrefOf, clip, oneLine, isLive, isReady, isStale } from "../mods/spec01-panel/panel.js";
 
 export { pinArtifacts, hrefOf, clip };
 // The lead's role is stored as "orchestrator", the value every log already holds and every older reader knows (one it does not
@@ -13,8 +13,7 @@ export const KINDS = ["intent", "dispatch", "progress", "evidence", "decision", 
 export const RETIRE_KINDS = ["withdraw", "supersede"];
 export const BLOCKED_KINDS = ["needs_input", "awaiting_approval"];
 export const FIELDS = ["id", "ts", "thread", "parent_thread", "needs", "repo", "author", "role", "terminal", "kind", "blocked_kind", "idempotency_key", "title", "body", "body_ref", "evidence", "assignee", "successor", "options"];
-export const SPARSE = ["goal"];
-export const INLINE_BYTES = 1024, OKR_CAP = 3, BRIEF_BYTES = 3072, SHOW_TAIL = 3, IDLE_MS = 3600e3;
+export const INLINE_BYTES = 1024, BRIEF_BYTES = 3072, SHOW_TAIL = 3, IDLE_MS = 3600e3;
 export const BRIEF_HINT = "L1: loomr show <T> --since <cursor> · L2: loomr body <event_id>";
 export const DEFAULT_FILE = process.env.HOME + "/loomr/.state/feed-v2.jsonl";
 
@@ -22,7 +21,7 @@ const ROLE_SET = new Set(ROLES), KIND_SET = new Set(KINDS), RETIRE_SET = new Set
 // Only these answer a blocked question; progress (a note), evidence and intent leave it in the Inbox. A passing verify of the
 // evidence head written after the blocked also clears it (finalizeFold).
 const UNBLOCK_SET = new Set(["reply", "decision", "dispatch", "withdraw", "supersede"]);
-const FIELD_SET = new Set([...FIELDS, ...SPARSE]);
+const FIELD_SET = new Set(FIELDS);
 const ISO_FAST = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,6})?Z$/;
 const SHA64 = /^[0-9a-f]{64}$/, LINK = /https?:\/\/[^\s"'<>()[\]{}，。、；！？]+/i;
 const dirname = (p) => p.slice(0, p.lastIndexOf("/")) || "/";
@@ -77,7 +76,6 @@ export function checkEvent(e) {
     if (e.kind !== "blocked") fail("options are set on blocked events only");
   }
   if ((e.kind === "supersede") !== isText(e.successor)) fail("successor is set on supersede events and only there");
-  if ("goal" in e && (typeof e.goal !== "boolean" || (e.goal && (e.kind !== "intent" || e.parent_thread !== null)))) fail("goal is a boolean, true only on a top-level intent");
   if (e.evidence !== null) {
     checkKeys(e.evidence, EV_REQ, EV_OPT, "evidence keys must be exactly cmd, exit, head, summary, and an optional url");
     if ("url" in e.evidence && !isText(e.evidence.url)) fail("evidence.url is a non-empty string when set");
@@ -97,7 +95,6 @@ export function makeEvent(input, now = Date.now()) {
   const extra = Object.keys(input).filter((k) => !FIELD_SET.has(k));
   if (extra.length) fail("unknown fields: " + extra.join(", "));
   const event = Object.fromEntries(FIELDS.map((k) => [k, input[k] ?? (k === "needs" ? [] : null)]));
-  for (const k of SPARSE) if (input[k] !== undefined && input[k] !== null) event[k] = input[k];
   event.id ??= newEventId(now); event.ts ??= new Date(now).toISOString();
   return checkEvent(event);
 }
@@ -117,7 +114,7 @@ function parseInto(text, seenIds, seenKeys, out) {
 }
 export function parseEvents(text) { const out = []; parseInto(text ?? "", new Set(), new Set(), out); return out; }
 
-const FEED_CACHE = new Map(), DELTA_PARENT = new WeakMap(), FOLD_CACHE = new WeakMap(), SNAP_META = new WeakMap(), OKR_CACHE = new WeakMap(), EMPTY_SET = new Set();
+const FEED_CACHE = new Map(), DELTA_PARENT = new WeakMap(), FOLD_CACHE = new WeakMap(), SNAP_META = new WeakMap(), EMPTY_SET = new Set();
 export function feedStamp(path) {
   try { const st = statSync(path, { bigint: true }); return `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`; }
   catch (err) { if (err.code === "ENOENT") return "0"; throw err; }
@@ -210,7 +207,7 @@ export function artifactOf(e) {
 }
 
 const blankThread = (thread, e) => ({
-  thread, status: "OPEN", repo: e.repo, title: null, goal: false, parent_thread: null, needs: [], needs_open: [], children: [],
+  thread, status: "OPEN", repo: e.repo, title: null, parent_thread: null, needs: [], needs_open: [], children: [],
   author: e.author, created: e.ts, updated: e.ts, events: 0, terminal: null, runtime: null, worker: null, worktree: null, dispatcher_terminal: null,
   blocked_kind: null, blocked_reason: null, blocked_options: null, blocked_at: null, dispatched_at: null, delivered_at: null, terminal_status: null, evidence_head: null, verified: false, verify: null, retired: null, needs_retired: {}, artifacts: [],
 });
@@ -228,7 +225,7 @@ function foldOne(state, e) {
   if (!t) state.threads.set(e.thread, (t = blankThread(e.thread, e)));
   t.events++; if (e.ts > t.updated) t.updated = e.ts;
   const k = e.kind;
-  if (k === "intent") { t.title = e.title; t.goal = e.goal === true; t.repo = e.repo; t.parent_thread = e.parent_thread; t.needs = e.needs; t.author = e.author; t.created = e.ts; }
+  if (k === "intent") { t.title = e.title; t.repo = e.repo; t.parent_thread = e.parent_thread; t.needs = e.needs; t.author = e.author; t.created = e.ts; }
   else if (k === "dispatch") { const a = e.assignee; t.worker = a.worker; t.terminal = a.terminal; t.dispatched_at = e.ts; t.runtime = a.terminal ? a.runtime ?? runtimeOf(a.terminal) : null; if (a.worktree !== undefined) t.worktree = a.worktree; if (e.terminal != null) t.dispatcher_terminal = e.terminal; }
   else if (k === "reparent") t.parent_thread = e.parent_thread;
   else if (RETIRE_SET.has(k)) t.retired = { event: e.id, ts: e.ts, successor: e.successor };
@@ -274,7 +271,7 @@ function finalizeFold(state) {
   const rolled = (t) => {
     if (t.verified || seen.has(t.thread)) return t.verified;
     seen.add(t.thread);
-    if (!t.goal && !t.retired && !t.blocked_kind && !t.worker && !t.evidence_head && t.shell) {
+    if (!t.retired && !t.blocked_kind && !t.worker && !t.evidence_head && t.shell) {
       let allOk = true;
       for (const id of t.children) { const c = byId.get(id); if (c && !c.retired && !rolled(c)) { allOk = false; break; } }
       t.verified = allOk;
@@ -296,7 +293,7 @@ function finalizeFold(state) {
 const cloneSnaps = (base) => {
   const n = base.length, out = new Array(n);
   for (let i = 0; i < n; i++) out[i] = { ...base[i] };
-  SNAP_META.set(out, { base, liveKey: "" });
+  SNAP_META.set(out, { stamped: false });
   return out;
 };
 const isTrivialDelta = (state, e) => (e.kind === "progress" || e.kind === "reply" || e.kind === "decision") && !e.evidence && state.threads.has(e.thread) && !state.threads.get(e.thread).blocked_kind;
@@ -344,10 +341,10 @@ export function withStatus(snapshots, live = []) {
   if (meta) {
     if (set.size) {
       for (const t of snapshots) stamp(t, set);
-      meta.liveKey = [...set].sort().join("\0");
+      meta.stamped = true;
     } else {
-      if (meta.liveKey) for (const t of snapshots) stamp(t, EMPTY_SET);
-      meta.liveKey = "";
+      if (meta.stamped) for (const t of snapshots) stamp(t, EMPTY_SET);
+      meta.stamped = false;
     }
     return snapshots;
   }
@@ -364,12 +361,10 @@ export function withStatus(snapshots, live = []) {
 }
 export const reduceThreads = (events, live = []) => withStatus(foldThreads(events), live);
 
-const activeOs = (snapshots, repo) => snapshots.filter((t) => t.goal && !t.parent_thread && !t.retired && t.repo === repo);
 export const parseDuration = (s) => { const m = /^([1-9]\d*)([mhd])$/.exec(s ?? ""); return m ? Number(m[1]) * { m: 60e3, h: 3600e3, d: 86400e3 }[m[2]] : null; };
+// Idle OPEN/STALE threads, minus every one a kept thread still hangs on as its parent or in its needs.
 export function pruneCandidates(snapshots, { repo = null, olderThan, now = Date.now() }) {
-  const byId = new Map(snapshots.map((t) => [t.thread, t]));
-  const underO = (t) => { for (let p = t, n = 0; p && n <= byId.size; p = byId.get(p.parent_thread), n++) if (p.goal && !p.parent_thread && !p.retired) return true; return false; };
-  const picked = new Set(snapshots.filter((t) => !t.retired && !t.goal && (!repo || t.repo === repo) && (t.status === "OPEN" || t.status === "STALE") && now - Date.parse(t.updated) > olderThan && !underO(t)).map((t) => t.thread));
+  const picked = new Set(snapshots.filter((t) => !t.retired && (!repo || t.repo === repo) && (t.status === "OPEN" || t.status === "STALE") && now - Date.parse(t.updated) > olderThan).map((t) => t.thread));
   for (let changed = true; changed;) {
     changed = false;
     for (const t of snapshots) if (!t.retired && !picked.has(t.thread)) for (const id of [t.parent_thread, ...t.needs]) if (picked.delete(id)) changed = true;
@@ -412,40 +407,6 @@ export function formatLs(shown, now = Date.now(), hidden = 0) {
   return [`${shown.length} threads · blocked ${c("BLOCKED")} · live ${c("LIVE")} · open ${shown.filter(FILTERS.open).length}${hidden ? ` · ${hidden} retired hidden, --all shows them` : ""}`, ...shown.map((t) => formatLsLine(t, now))].join("\n") + "\n";
 }
 
-export function okrView(snapshots, { repo = null, all = false, now = Date.now() } = {}) {
-  const meta = SNAP_META.get(snapshots);
-  let r;
-  if (meta) {
-    let byKey = OKR_CACHE.get(meta.base);
-    if (!byKey) OKR_CACHE.set(meta.base, (byKey = new Map()));
-    const k = `${meta.liveKey}|${repo ?? ""}|${all ? 1 : 0}`;
-    r = byKey.get(k);
-    if (!r) { r = buildOkr(snapshots, { repo, all }); byKey.set(k, r); }
-  } else r = buildOkr(snapshots, { repo, all });
-  return {
-    summary: { live: r.liveTotal, live_on_o: r.liveOnO, live_loose: r.liveTotal - r.liveOnO, active_o: r.activeO, retired_hidden: r.hidden },
-    okrs: r.okrs.map(({ o, sub, verified, total, live, blocked, last, stalled, done, artifacts }) => ({
-      thread: o.thread, title: o.title, repo: o.repo, status: o.status, retired: Boolean(o.retired),
-      kr: { verified, total }, live, blocked, last_active: last, stalled, stalled_for: stalled ? relTime(last, now) : null, done,
-      artifacts: artifacts.map((a) => ({ ...a, href: hrefOf(a.url) })),
-      children: sub.filter((s) => all || !s.t.retired).map(({ t, depth }) => ({ thread: t.thread, title: t.title, status: t.status, verified: t.verified, depth })),
-    })),
-    loose: r.loose,
-  };
-}
-const powerStats = (s) => `${s.live_on_o}/${s.live} LIVE on active Os (${s.live_loose} loose) · active Os ${s.active_o}`;
-export function formatOkr({ summary: s, okrs, loose }) {
-  const lines = [`Force: ${powerStats(s)}${s.retired_hidden ? ` · ${s.retired_hidden} retired hidden, --all shows them` : ""}`];
-  if (!okrs.length) lines.push("No active O: mark 1-3 current campaigns with loomr post --okr --repo <r> --title <t>");
-  for (const o of okrs) {
-    const tail = o.retired ? o.status : o.stalled ? "stalled " + o.stalled_for : o.done ? "all KR✓, close out" : "active";
-    lines.push(`◎ ${o.thread} ${o.repo} ` + [`${o.kr.verified}/${o.kr.total} KR✓`, `LIVE ${o.live}`, o.blocked && `⟂ ${o.blocked}`, tail, clip(o.title, 40)].filter(Boolean).join(" · "));
-    for (const a of o.artifacts) lines.push("  🔗 " + (a.label ? clip(a.label, 40) + " · " : "") + a.url + " ^" + a.thread);
-    for (const c of o.children) lines.push(`${"  ".repeat(c.depth)}${markOf(c.status)} ${c.thread} ${c.status} ${clip(c.title ?? "(no intent)", 40)}`);
-  }
-  return [...lines, `Loose (no O): LIVE ${loose.live} · ready ${loose.ready} · stale ${loose.stale}`].join("\n") + "\n";
-}
-
 export function briefView(events, snapshots, { repo = null, now = Date.now() } = {}) {
   const cursor = new Map(); for (const e of events) if (e.thread) cursor.set(e.thread, e.id);
   const row = (t) => ({ thread: t.thread, status: t.status, repo: t.repo, cursor: cursor.get(t.thread), updated: t.updated, title: t.title });
@@ -454,36 +415,20 @@ export function briefView(events, snapshots, { repo = null, now = Date.now() } =
   // Idle (ORCA nothingRuns): unfinished, nothing running it (not LIVE, BLOCKED, VERIFIED, retired, nor a shell over live children), quiet > 1h; oldest first.
   const idle = snapshots.filter((t) => (!repo || t.repo === repo) && (t.status === "OPEN" || t.status === "STALE") && !t.shell && now - Date.parse(t.updated) > IDLE_MS)
     .sort((a, b) => (a.updated < b.updated ? -1 : a.updated > b.updated ? 1 : 0)).map(row);
-  const { summary, okrs } = okrView(snapshots, { repo, now });
-  return { repo, summary, okrs: okrs.map(({ thread, title, kr, live, blocked }) => ({ thread, title, kr, live, blocked })), idle, blocked: pick("blocked"), live: pick("live"), ready: queue("ready"), stale: queue("stale") };
+  return { repo, idle, blocked: pick("blocked"), live: pick("live"), ready: queue("ready"), stale: queue("stale") };
 }
 export function formatBrief(view, now = Date.now()) {
-  const head = `L0 brief · ${view.repo ?? "all repos"} · Force ${powerStats(view.summary)}`;
-  const oLine = (o) => "◎ " + [`${o.thread} ${o.kr.verified}/${o.kr.total} KR✓`, `LIVE ${o.live}`, o.blocked && `⟂ ${o.blocked}`, clip(o.title, 28)].filter(Boolean).join(" · ");
+  const head = `L0 brief · ${view.repo ?? "all repos"}`;
   const tLine = (st) => (t) => "  " + [t.thread, st && t.status, !view.repo && t.repo, "cursor:" + t.cursor, relTime(t.updated, now), clip(t.title ?? "(no intent)", 28)].filter(Boolean).join(" ");
   let out;
   for (let cap = 8; cap >= 0; cap--) {
     const fold = (rows, total, line) => { const shown = rows.slice(0, cap); return [...shown.map(line), ...(total > shown.length ? [`  +${total - shown.length} more`] : [])]; };
     const idle = [...view.idle.slice(0, cap).map((t) => `${t.thread}(${relTime(t.updated, now)})`), view.idle.length > cap && `+${view.idle.length - cap} more`].filter(Boolean);
-    out = [head, ...fold(view.okrs, view.okrs.length, oLine), ...(view.idle.length ? [`IDLE ${view.idle.length}: ${idle.join(", ")}`] : []), "BLOCKED " + view.blocked.length, ...fold(view.blocked, view.blocked.length, tLine(true)), "LIVE " + view.live.length, ...fold(view.live, view.live.length, tLine(true)), "ready " + view.ready.count, ...fold(view.ready.top, view.ready.count, tLine(false)), "stale " + view.stale.count, ...fold(view.stale.top, view.stale.count, tLine(false)), BRIEF_HINT].join("\n") + "\n";
+    out = [head, ...(view.idle.length ? [`IDLE ${view.idle.length}: ${idle.join(", ")}`] : []), "BLOCKED " + view.blocked.length, ...fold(view.blocked, view.blocked.length, tLine(true)), "LIVE " + view.live.length, ...fold(view.live, view.live.length, tLine(true)), "ready " + view.ready.count, ...fold(view.ready.top, view.ready.count, tLine(false)), "stale " + view.stale.count, ...fold(view.stale.top, view.stale.count, tLine(false)), BRIEF_HINT].join("\n") + "\n";
     if (Buffer.byteLength(out) <= BRIEF_BYTES) break;
   }
   return out;
 }
-// Close-out ledger: one Markdown line per (thread, status) in <feed dir>/journal/<YYYY-MM>.md, dated by the closing event (UTC), no LLM.
-// ponytail: dedup reads only that month's file and is not under the feed lock; two racing closes of one thread may both append.
-export function journal(file, t, status, ts) {
-  try {
-    const path = `${dirname(file)}/journal/${ts.slice(0, 7)}.md`, cell = (s) => oneLine(s).replaceAll("|", "\\|");
-    if (existsSync(path) && readFileSync(path, "utf8").split("\n").some((l) => { const f = l.split(" | "); return f[1] === t.thread && f[2] === status; })) return;
-    mkdirSync(dirname(path), { recursive: true });
-    appendFileSync(path, ["- " + ts.slice(0, 10), t.thread, status, cell(t.title ?? "(no intent)"), t.artifacts[0] && cell(t.artifacts[0].url)].filter(Boolean).join(" | ") + "\n");
-  } catch {} // the ledger is a convenience: a failed append never fails the verify or retirement it follows
-}
-const journalRetired = async (file, ids) => {
-  const set = new Set(ids);
-  for (const t of foldThreads(await readEvents(file))) if (set.has(t.thread) && t.retired) journal(file, t, threadStatus(t, EMPTY_SET), t.retired.ts);
-};
 export const repoOfCwd = (cwd, repos) => (cwd ?? "").split("/").reverse().find((s) => repos.has(s)) ?? null;
 
 export function threadDocs(events, threads) {
@@ -534,20 +479,21 @@ const USAGE = [
   "loomr skills [--cwd <dir>] [--json]",
   "loomr ls [--repo <r>] [--filter current|open|ready|stale|blocked|live|all] [--ready|--stale|--all] [--json]",
   "loomr show <thread> [--since <id>] [--full] [--json] | body <event_id> | search <query> [--repo <r>] [--limit N] [--all] [--json]",
-  "loomr brief [--repo <r>] [--json] | okr [--repo <r>] [--all] [--json]",
+  "loomr brief [--repo <r>] [--json]",
   "loomr lead [--dir <path>] [--agent agy|claude|codex|pi] [--model <m>] [--repo <r>] [--print-cmd] [--force] [--name <label>]   start the repo's lead here (agent and model: see loomr config; --name: what the web and Herdr call it, at most 32 characters): L0 brief warm-start, guard on; claude and agy also deny file edits, codex by its hook; refused while the repo has another live lead, unless --force",
   "loomr lead rename <terminal> --name <label>   name a live lead, --name \"\" for its default again",
-  "loomr config [--json] | config set lead.agent|lead.model|worker.agent|worker.model <value>   show which agent and model the lead and the workers get and where each comes from, or save one (\"\" clears it). Order: --agent/--model, env, config file, first agent CLI on PATH (lead: agy, claude, codex, pi; worker: claude, codex, agy, pi); another vendor's model is refused, except on pi",
-  "loomr post --repo <r> --title <t> [--thread <id>] [--okr [--force] | --parent <t>] [--needs <a,b>] [--body <t>|-] [--launch --model <m> ...]",
+  "loomr config [--json] | config set lead.agent|lead.model|worker.agent|worker.model|decision.provider|decision.light_model|decision.heavy_model <value>   show which agent and model the lead and the workers get and where each comes from, or save one (\"\" clears it). Order: --agent/--model, env, config file, first agent CLI on PATH (lead: agy, claude, codex, pi; worker: claude, codex, agy, pi); another vendor's model is refused, except on pi. Optional decision model (off by default, needs its API key): with both tiers set, post|dispatch --launch without --model asks it light or heavy and takes that tier's model; any failure keeps the usual model",
+  "loomr post --repo <r> --title <t> [--thread <id>] [--parent <t>] [--needs <a,b>] [--body <t>|-] [--launch --model <m> ...]",
   "loomr dispatch <t> (--worker <w> --terminal <id> --accept <t>|- | --launch --model <m> [--repo-dir <d>] [--agent claude|agy|codex|pi] [--cmd <c>]) [--runtime auto|hc|rex] [--force]",
   "loomr reply <t> --kind progress|evidence|decision|blocked|reply [--role worker|lead|human] [--blocked-kind needs_input|awaiting_approval] [--option <a> ... [--recommend <a>]] [--cmd <c> --exit <n> --head <h> | --file <p>] [--summary <s>] [--url <u>] <text>|-",
   "loomr verify --repo <r> --head <h> (--cmd <c> --exit <n> | --file <p>) [--summary <s>] [--retire]",
   "loomr withdraw|supersede|reparent <t> [--by <t>|--parent <t>|none] [<reason>|-] | retire [<t>|--all] [--dry-run] [--force] | prune [--repo <r>] [--older-than 48h] [--dry-run]",
+  "loomr decide --input <text>|- (--q <question> [--choice <a,b,...>|--score <low,...,high>] ... | --questions-json <json>|-) [--json]   ask the optional decision model closed questions; with none configured, or on any failure, it prints a fallback (exit 0, --json: {ok: false, fallback: true, reason}) and you decide yourself",
   "loomr send <terminal> [--runtime auto|hc|rex] [--raw] <text>|- | serve [--host 127.0.0.1] [--port 4200] | guard [on|off|status|install|uninstall [--dry-run]|check [--agent agy|codex]|stop|brief]",
-  "env: FEED_FILE, FEED_AUTHOR, FEED_TERMINAL, FEED_LIVE, REX_BIN, LOOM_NO_NOTIFY=1, LOOMR_LEAD_AGENT, LOOMR_LEAD_MODEL, LOOMR_WORKER_AGENT, LOOMR_WORKER_MODEL, LOOMR_CONFIG (config file, ~/.config/loomr/config.json)",
+  "env: FEED_FILE, FEED_AUTHOR, FEED_TERMINAL, FEED_LIVE, REX_BIN, LOOM_NO_NOTIFY=1, LOOMR_LEAD_AGENT, LOOMR_LEAD_MODEL, LOOMR_WORKER_AGENT, LOOMR_WORKER_MODEL, LOOMR_CONFIG (config file, ~/.config/loomr/config.json), LOOMR_DECISION_PROVIDER (gemini-decision-2|off), GEMINI_API_KEY, GEMINI_BASE_URL",
 ].join("\n");
 
-const FLAGS = new Set(["json", "force", "help", "full", "all", "launch", "dry-run", "retire", "ready", "stale", "raw", "okr", "print-cmd"]);
+const FLAGS = new Set(["json", "force", "help", "full", "all", "launch", "dry-run", "retire", "ready", "stale", "raw", "print-cmd"]);
 const VALUES = new Set(["repo", "filter", "since", "title", "thread", "parent", "needs", "role", "idempotency-key", "body", "worker", "terminal", "accept", "runtime", "kind", "blocked-kind", "cmd", "exit", "head", "summary", "file", "by", "repo-dir", "agent", "model", "limit", "option", "recommend", "session", "settings", "host", "port", "url", "older-than", "cwd", "dir", "name"]);
 export function parseArgv(args) {
   const values = {}, positionals = [];
@@ -665,11 +611,38 @@ async function runGuard(rest, { env, stdin, now, exec }) {
   return { code: 0, out: (guardMod.isOrchestrator(file, session) ? "lead " : "not lead ") + session + "\n" };
 }
 
+// The config file for the decision model only: unreadable means no decision model, not an error.
+async function decisionOf(env) {
+  const [{ readConfig, configPath }, { decisionSettings }] = await Promise.all([import("./config.js"), import("./decide.js")]);
+  try { return decisionSettings(env, readConfig(configPath(env)), configPath(env)); }
+  catch (e) { return { ...decisionSettings({}, {}), reason: "config unreadable: " + e.message }; }
+}
+
+// decide has its own argv: --choice and --score shape the --q before them, so order matters.
+async function runDecide(rest, { env, stdin, fetch }) {
+  const { parseDecideArgs, checkQuestions, decide, formatDecision } = await import("./decide.js"), a = parseDecideArgs(rest);
+  if (a.help) return { code: 0, out: USAGE + "\n" };
+  if (a.error) usage(a.error);
+  const input = a.input === "-" ? await stdin() : a.input;
+  let questions = a.questions;
+  if (!questions) {
+    const raw = a.questionsJson === "-" ? await stdin() : a.questionsJson;
+    try { questions = JSON.parse(raw); } catch (e) { usage("--questions-json is not valid JSON: " + e.message); }
+  }
+  const problem = checkQuestions(questions);
+  if (problem) usage("--questions-json: " + problem);
+  if (!input?.trim()) usage("decide needs a non-empty --input");
+  const r = await decide({ input, questions }, { env, settings: await decisionOf(env), fetch });
+  return { code: 0, out: a.json ? JSON.stringify(r) + "\n" : formatDecision(r, questions) };
+}
+
 export async function run(argv, deps = {}) {
   const env = deps.env ?? process.env, stdin = deps.stdin ?? (() => Bun.stdin.text()), now = deps.now ?? Date.now(), exec = deps.exec ?? spawnExec;
+  const fetchFn = deps.fetch ?? globalThis.fetch;
   const [command, ...rest] = argv;
   if (!command || command === "help" || command === "--help" || command === "-h") return { code: 0, out: USAGE + "\n" };
   if (command === "guard") return runGuard(rest, { env, stdin, now, exec });
+  if (command === "decide") return runDecide(rest, { env, stdin, fetch: fetchFn });
   const { values: v, positionals } = parseArgv(rest);
   if (v.help) return { code: 0, out: USAGE + "\n" };
   if (command === "skills") {
@@ -679,7 +652,7 @@ export async function run(argv, deps = {}) {
   if (command === "config") {
     const { configView, formatConfig, setConfig } = await import("./config.js"), [sub, name, value, ...extra] = positionals;
     if (!sub) { const view = configView(env); return { code: 0, out: v.json ? JSON.stringify(view) + "\n" : formatConfig(view) }; }
-    if (sub !== "set" || name === undefined || value === undefined || extra.length) usage("config takes nothing, or set lead.agent|lead.model|worker.agent|worker.model <value>");
+    if (sub !== "set" || name === undefined || value === undefined || extra.length) usage("config takes nothing, or set lead.agent|lead.model|worker.agent|worker.model|decision.provider|decision.light_model|decision.heavy_model <value>");
     return { code: 0, out: setConfig(env, name, value.trim()) };
   }
   const file = env.FEED_FILE || DEFAULT_FILE, author = env.FEED_AUTHOR || env.USER || "unknown";
@@ -697,18 +670,33 @@ export async function run(argv, deps = {}) {
     if (t.terminal && !v.force && await makeRuntime(t.runtime, { env, exec }).isLive(t.terminal)) throw new Exit(1, `busy: ${t.thread} is held by live ${t.runtime} terminal ${t.terminal} (worker ${t.worker}); --force takes it over`);
     return t;
   };
-  // Checked before anything is written, so a refused agent or model leaves no thread behind.
-  const launchAgent = async () => {
+  // Checked before anything is written, so a refused agent or model leaves no thread behind. task() gives the
+  // {title, body} the optional decision model routes by; it runs only when routing can happen: no --model, no --cmd, a
+  // decision provider on and both tiers set. A routed model that is not the agent's is dropped like any other failure.
+  const launchAgent = async (task) => {
     if (v.terminal) usage("--launch starts its own terminal; drop --terminal");
-    const [{ AGENTS }, { resolveAgent, checkModel }] = await Promise.all([import("./launch.js"), import("./config.js")]);
+    const [{ AGENTS }, { resolveAgent, checkModel, modelMismatch }] = await Promise.all([import("./launch.js"), import("./config.js")]);
     // --cmd runs no agent: the name only labels the worker.
-    const picked = v.cmd ? { agent: v.agent ?? "claude", agentFrom: "--agent", model: null } : resolveAgent("worker", { flags: v, env });
+    let picked = v.cmd ? { agent: v.agent ?? "claude", agentFrom: "--agent", model: null } : resolveAgent("worker", { flags: v, env });
     if (!AGENTS[picked.agent]) usage("--agent must be " + Object.keys(AGENTS).join("|") + (picked.agentFrom === "--agent" ? "" : ` (${picked.agentFrom} is "${picked.agent}")`));
+    if (!v.cmd && v.model === undefined) {
+      const settings = await decisionOf(env);
+      if (settings.active && settings.light_model && settings.heavy_model) {
+        const { routeModel } = await import("./decide.js"), about = await task().catch(() => null), routed = about && await routeModel(about, { env, settings, fetch: fetchFn });
+        if (routed && !modelMismatch(picked.agent, routed.model)) picked = { ...picked, model: routed.model, modelFrom: "decision." + routed.tier + "_model", routed };
+      }
+    }
     if (!v.cmd && picked.agent === "claude" && !picked.model) usage("--launch with claude needs --model <m> (e.g. opus|sonnet), or a default: loomr config set worker.model opus");
     checkModel(picked);
     return picked;
   };
-  const launchThread = async (threadId, acceptText, { agent, model }, k = key) => {
+  // The thread's title, its latest intent and the acceptance text, for routing a dispatch --launch.
+  const threadTask = (id, accept) => async () => {
+    const events = await readEvents(file), t = foldThreads(events).find((x) => x.thread === id), intent = events.findLast((e) => e.thread === id && e.kind === "intent");
+    return { title: t?.title ?? id, body: [intent ? await fullBody(file, intent) : null, accept].filter(Boolean).join("\n\n") };
+  };
+  const routedLine = ({ routed }) => (routed ? `model ${routed.model}: ${routed.provider} routed it ${routed.tier} (confidence ${routed.confidence.toFixed(2)})\n` : "");
+  const launchThread = async (threadId, acceptText, { agent, model, routed }, k = key) => {
     const [{ AGENTS, DEFAULT_ACCEPT, slugOf, nameOf, firstPrompt, relatedThreads, gitRoot, ensureWorktree, dropWorktree }, { resolve }] = await Promise.all([import("./launch.js"), import("node:path")]);
     const runtime = (v.runtime ?? "auto") === "auto" ? (Bun.which("hc") ? "hc" : "rex") : pickRuntime("", v.runtime);
     const repo = await gitRoot(v["repo-dir"] ?? process.cwd()) ?? usage("--repo-dir is not inside a git repo: " + (v["repo-dir"] ?? process.cwd()));
@@ -717,13 +705,13 @@ export async function run(argv, deps = {}) {
     const done = await write(async (events) => {
       const t = await claimable(events, threadId), worker = v.worker ?? `${agent}-${slugOf(t.thread)}`;
       const tree = await ensureWorktree(repo, t.thread).catch((e) => { throw new Exit(1, e.message); });
-      const argv = ["env", "FEED_FILE=" + resolve(file), "FEED_THREAD=" + t.thread, "FEED_AUTHOR=" + worker, ...(v.cmd ? ["sh", "-c", v.cmd] : AGENTS[agent](model, firstPrompt(t.thread, body, relatedThreads(t, foldThreads(events)))))];
+      const argv = ["env", "FEED_FILE=" + resolve(file), "FEED_THREAD=" + t.thread, "FEED_AUTHOR=" + worker, ...(v.cmd ? ["sh", "-c", v.cmd] : AGENTS[agent](model, firstPrompt(t.thread, body, relatedThreads(t, foldThreads(events))), tree.worktree))];
       started = await makeRuntime(runtime, { env, exec }).launch({ cwd: tree.worktree, argv, label: t.thread, name: nameOf(t.thread), parent: env.HC_TERMINAL_ID || null });
       if (!started.ok) { await dropWorktree(repo, tree); throw new Exit(1, `launch on ${runtime} failed: ${started.note}`); }
       started.worktree = tree.worktree;
       return { kind: "dispatch", role: LEAD_ROLE, thread: t.thread, repo: t.repo, assignee: { worker, terminal: started.id, runtime, worktree: tree.worktree }, body };
     }, k);
-    return started ? { code: 0, out: done.out + `launched ${runtime} ${started.id} in ${started.worktree}\n` } : done;
+    return started ? { code: 0, out: done.out + routedLine({ routed }) + `launched ${runtime} ${started.id} in ${started.worktree}\n` } : done;
   };
   const reclaim = async (targets, opts = {}) => {
     const { retireOne, retireLine } = await import("./retire.js"), results = [];
@@ -785,7 +773,6 @@ export async function run(argv, deps = {}) {
     }
     return { code: (await startOrch(plan, { file, env, now, spawn: deps.spawnTty })) ?? 0, out: "" };
   }
-  if (command === "okr") { const view = okrView((await load()).snapshots, { repo: v.repo ?? null, all: Boolean(v.all), now }); return emit(view, formatOkr(view)); }
   if (command === "body") {
     if (!positionals[0]) usage("body needs <event_id>");
     const e = (await readEvents(file)).find((x) => x.id === positionals[0]) ?? usage("unknown event: " + positionals[0]);
@@ -795,23 +782,20 @@ export async function run(argv, deps = {}) {
     // A bare word here is almost always a thread id missing its --thread; posting anyway would bury it under a random t… slug.
     if (positionals.length) usage(`post takes no positional arguments — pass --thread <id> (got: ${positionals.join(" ")})`);
     if (!v.repo || !v.title) usage("post needs --repo and --title");
-    if (v.okr && v.parent) usage("--okr marks a top-level O; drop --parent");
-    const picked = v.launch ? await launchAgent() : null;
-    const needs = (v.needs ?? "").split(",").map((t) => t.trim()).filter(Boolean), thread = v.thread ?? "t" + newEventId(now).slice(1, 11), body = await textArg(v.body, stdin);
+    const body = await textArg(v.body, stdin), picked = v.launch ? await launchAgent(async () => ({ title: v.title, body: [body, v.accept && v.accept !== "-" ? v.accept : null].filter(Boolean).join("\n\n") })) : null;
+    const needs = (v.needs ?? "").split(",").map((t) => t.trim()).filter(Boolean), thread = v.thread ?? "t" + newEventId(now).slice(1, 11);
     const posted = await write((events) => {
-      const snapshots = foldThreads(events), known = new Set(snapshots.map((t) => t.thread));
+      const known = new Set(foldThreads(events).map((t) => t.thread));
       for (const ref of [v.parent, ...needs].filter(Boolean)) if (!known.has(ref)) usage("unknown thread: " + ref);
       if (known.has(thread)) usage("thread exists: " + thread);
-      const active = v.okr && !v.force ? activeOs(snapshots, v.repo) : [];
-      if (active.length >= OKR_CAP) throw new Exit(1, `okr cap: ${v.repo} already has ${active.length} active Os (max ${OKR_CAP}); close one first (loomr withdraw <O> "met"), or --force:\n` + active.map((t) => `  ◎ ${t.thread} ${clip(t.title, 40)}`).join("\n"));
-      return { kind: "intent", role: pickRole("post", v.role, LEAD_ROLE), thread, repo: v.repo, title: v.title, parent_thread: v.parent ?? null, needs, body, goal: v.okr ? true : null };
+      return { kind: "intent", role: pickRole("post", v.role, LEAD_ROLE), thread, repo: v.repo, title: v.title, parent_thread: v.parent ?? null, needs, body };
     });
     if (!v.launch) return posted;
     const launched = await launchThread(posted.event.thread, v.accept && v.accept !== "-" ? v.accept : null, picked, key ? key + ":dispatch" : null);
     return { code: 0, out: posted.out + launched.out };
   }
   if (command === "dispatch") {
-    if (v.launch) { const picked = await launchAgent(); return launchThread(positionals[0], await textArg(v.accept, stdin), picked); }
+    if (v.launch) { const accept = await textArg(v.accept, stdin), picked = await launchAgent(threadTask(positionals[0], accept)); return launchThread(positionals[0], accept, picked); }
     if (!v.worker || !v.terminal || !v.accept) usage("dispatch needs --worker, --terminal and --accept");
     const runtime = pickRuntime(v.terminal, v.runtime), body = await textArg(v.accept, stdin);
     return write(async (events) => { const t = await claimable(events); return { kind: "dispatch", role: LEAD_ROLE, thread: t.thread, repo: t.repo, assignee: { worker: v.worker, terminal: v.terminal, runtime }, body }; });
@@ -852,7 +836,6 @@ export async function run(argv, deps = {}) {
     if (v.retire && evidence.exit !== 0) usage("--retire needs a passing verify");
     const written = await write(() => ({ kind: "verify", role: "system", thread: null, repo: v.repo, evidence, body: null }));
     const named = evidence.exit === 0 ? foldThreads(await readEvents(file)).filter((t) => t.repo === v.repo && sameHead(t.evidence_head, evidence.head)) : [];
-    for (const t of named) if (t.verified && !t.retired) journal(file, t, "VERIFIED:" + shortHead(evidence.head), written.event.ts);
     const done = signed(evidence, written);
     if (!v.retire) return done;
     const { retirable } = await import("./retire.js");
@@ -875,18 +858,16 @@ export async function run(argv, deps = {}) {
       for (let p = parent, n = 0; p && n <= byId.size; p = byId.get(p)?.parent_thread, n++) if (p === t.thread) usage(p === parent ? "a thread cannot be its own parent" : `cycle: ${parent} is under ${t.thread}`);
       return { kind: "reparent", role, thread: t.thread, repo: t.repo, parent_thread: parent, body };
     });
-    if (command !== "reparent") await journalRetired(file, [done.event.thread]);
     return done;
   }
   if (command === "prune") {
     const dur = v["older-than"] ?? "48h", olderThan = parseDuration(dur) ?? usage("--older-than must be <N>m|<N>h|<N>d, e.g. 48h");
     const stale = pruneCandidates((await load()).snapshots, { repo: v.repo ?? null, olderThan, now });
-    if (!stale.length) return { code: 0, out: `nothing to prune: no loose OPEN/STALE thread idle > ${dur}\n` };
+    if (!stale.length) return { code: 0, out: `nothing to prune: no OPEN/STALE thread idle > ${dur}\n` };
     const rows = stale.map((t) => formatLsLine(t, now)).join("\n") + "\n";
-    if (v["dry-run"]) return { code: 0, out: `would prune ${stale.length} loose threads idle > ${dur} (dry run, nothing written)\n${rows}` };
-    let out = `pruned ${stale.length} loose threads idle > ${dur}\n${rows}`;
-    for (const t of stale) out += (await write(() => ({ kind: "withdraw", role: LEAD_ROLE, thread: t.thread, repo: t.repo, body: `pruned: stale loose thread > ${dur}` }), "prune:" + t.thread)).out;
-    await journalRetired(file, stale.map((t) => t.thread));
+    if (v["dry-run"]) return { code: 0, out: `would prune ${stale.length} threads idle > ${dur} (dry run, nothing written)\n${rows}` };
+    let out = `pruned ${stale.length} threads idle > ${dur}\n${rows}`;
+    for (const t of stale) out += (await write(() => ({ kind: "withdraw", role: LEAD_ROLE, thread: t.thread, repo: t.repo, body: `pruned: stale thread > ${dur}` }), "prune:" + t.thread)).out;
     return { code: 0, out };
   }
   if (command === "retire") {

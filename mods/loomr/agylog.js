@@ -2,7 +2,9 @@
 // process holds several conversations open (its subagents' too). The conversation is named by the presence lock the process
 // holds, else by its open database, its command line (`--conversation`) or its open folders (findAgyLog); the helper then
 // reads that log once its cache says so. It looks again by itself after 30 s, and on every `send`, and loses it again.
-// Shared by sidecar.js (Herdr) and cli/orch-bridge.js (web), which bring `exec` and the cache file. No imports.
+// Shared by sidecar.js (Herdr) and cli/orch-bridge.js (web), which bring `exec` and the cache file. Imports only pure.js.
+// A terminal is named bare, as `hc` and the helper's cache name it: Herdr's address "hc:t2zq" is "t2zq" here.
+import { bare } from "./pure.js";
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const ONLY_UUID = new RegExp(`^${UUID}$`, "i");
 const LOCK = new RegExp(`^n.*/\\.gemini/antigravity-cli/presence/(${UUID})\\.lock$`, "i");
@@ -47,14 +49,15 @@ export function openConversations(lsof) {
 // and `process` ("<agent pid>@<terminal created_ms>") and `pids` are the terminal's, so an entry of another process is
 // made anew from `hc get`; every other entry stays as it is.
 export function patchCache(text, terminal, info, path, now = Date.now()) {
+  const id = bare(terminal);
   let cache = null;
   try { cache = JSON.parse(text); } catch {}
   if (!cache || typeof cache !== "object" || Array.isArray(cache)) cache = {};
   const fg = info.foreground ?? {}, pid = fg.pid ?? info.pid, process = `${pid}@${info.created_ms}`;
-  const was = cache.entries?.[terminal];
+  const was = cache.entries?.[id];
   const entry = was?.kind === "agy" && was.process === process && Array.isArray(was.pids) ? was
     : { kind: "agy", cwd: fg.cwd ?? info.cwd, pids: [...new Set([pid, info.pid].filter(Number.isInteger))], process };
-  return JSON.stringify({ ...cache, entries: { ...cache.entries, [terminal]: { ...entry, path, checked: now / 1000 } }, feeds: cache.feeds ?? {} });
+  return JSON.stringify({ ...cache, entries: { ...cache.entries, [id]: { ...entry, path, checked: now / 1000 } }, feeds: cache.feeds ?? {} });
 }
 
 // Where a program may be when PATH does not name it: an app started from Finder may have only /usr/bin:/bin.
@@ -67,7 +70,8 @@ const PLACES = { hc: (home) => [`${home}/.local/bin/hc`, "/opt/homebrew/bin/hc",
 // `exec(argv)` resolves { code, stdout }.
 export async function findAgyLog({ terminal, home, exec }) {
   try {
-    if (terminal.includes("/")) return null;
+    const id = bare(terminal);
+    if (id.includes("/")) return null;
     // `ok`: whether an answer is one; else the program is tried where it may also be.
     const out = async ([cmd, ...args], ok = () => true) => {
       for (const bin of [cmd, ...(PLACES[cmd]?.(home) ?? [])]) {
@@ -84,7 +88,7 @@ export async function findAgyLog({ terminal, home, exec }) {
       const parts = (await out(["head", "-c", "400", ...paths, "/dev/null"])).split(/^==> (.*) <==$/m);
       return paths.filter((p) => /"source":\s*"([A-Z_]*)"/.exec(parts[parts.indexOf(p) + 1] ?? "")?.[1] === "USER_EXPLICIT");
     };
-    const got = await out(["hc", "get", terminal, "--json"], (text) => Number.isInteger(pidOf(text)));
+    const got = await out(["hc", "get", id, "--json"], (text) => Number.isInteger(pidOf(text)));
     if (!got) return null;
     const info = JSON.parse(got), lsof = await out(["lsof", "-nP", "-Fn", "-p", String(pidOf(got))]);
     const named = conversationOf(info.foreground?.argv) ?? conversationOf(info.argv);

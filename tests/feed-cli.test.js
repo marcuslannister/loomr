@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, writeFileSync, appendFileSync, openSync, clo
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dlopen, FFIType } from "bun:ffi";
-import { run, makeEvent, appendEvent, readEvents, reduceThreads, parseEvents, blobPath, INLINE_BYTES, okrView } from "../cli/feed.js";
+import { run, makeEvent, appendEvent, readEvents, reduceThreads, parseEvents, blobPath, INLINE_BYTES, briefView } from "../cli/feed.js";
 import { makeRuntime, runtimeOf, spawnExec } from "../cli/runtime.js";
 import { worktreeGuard } from "../cli/retire.js";
 import { convertBoard } from "../cli/import-sample.js";
@@ -502,13 +502,23 @@ test("dispatch --launch builds a wt/<slug> worktree beside the repo, starts the 
   const argv = run.slice(run.indexOf("--") + 1);
   expect(argv.slice(0, 7)).toEqual(["env", "FEED_FILE=" + file, "FEED_THREAD=SHIP-IT", "FEED_AUTHOR=claude-ship-it", "claude", "--model", "opus"]);
   expect(argv[7]).toContain("loomr show SHIP-IT");
-  expect(argv[7]).toContain("You own the implementation. Meet the acceptance criteria by the most efficient, accurate route. Raise `blocked` only for an irreversible action or conflicting requirements.");
+  expect(argv[7]).toContain("You own the implementation. Aim for the best first-principles solution without legacy baggage or compat shims inside your OWNS. Raise `blocked` only for an irreversible action or conflicting requirements.");
   expect(argv[7].match(/irreversible/g)).toHaveLength(1);
   expect(argv[7]).not.toMatch(/red line/i);
   expect(argv[7]).toContain("tests green");
   const dispatch = (await readEvents(file)).at(-1);
   expect(dispatch.assignee).toEqual({ worker: "claude-ship-it", terminal: "tl1", runtime: "hc", worktree: tree });
   expect(dispatch.body).toBe("tests green");
+});
+
+test("dispatch --launch starts agy with no prompt to answer: its worktree trusted for the session, tool calls auto-approved, no settings file written", async () => {
+  const file = tempFile();
+  const rig = launchRig();
+  await feed(file, ["post", "--repo", "app", "--title", "Ship it", "--thread", "SHIP-IT"]);
+  expect((await feed(file, ["dispatch", "SHIP-IT", "--launch", "--agent", "agy", "--model", "gemini-x", "--runtime", "hc", "--repo-dir", rig.repo], { exec: rig.exec })).code).toBe(0);
+  const argv = rig.runs[0].slice(rig.runs[0].indexOf("--") + 1);
+  expect(argv.slice(4, -1)).toEqual(["agy", "--model", "gemini-x", "--settings", JSON.stringify({ trustedWorkspaces: [rig.repo + "-ship-it"] }), "--dangerously-skip-permissions", "-i"]);
+  expect(argv.at(-1)).toContain("loomr show SHIP-IT");
 });
 
 test("dispatch --launch from inside a terminal makes it the worker's hc parent, so the rail nests the worker under it", async () => {
@@ -871,20 +881,20 @@ test("send auto-logs a reply to the bound active thread unless --raw is set", as
 });
 
 
-async function okrSeed(file) {
+async function treeSeed(file) {
   const post = (thread, title, extra = [], repo = "r") => feed(file, ["post", "--repo", repo, "--title", title, "--thread", thread, ...extra]);
-  await post("O1", "Main O", ["--okr"]);
-  await post("K1", "KR one", ["--parent", "O1"]);
-  await post("K2", "KR two", ["--parent", "O1"]);
+  await post("O1", "Main");
+  await post("K1", "kid one", ["--parent", "O1"]);
+  await post("K2", "kid two", ["--parent", "O1"]);
   await post("G1", "grand", ["--parent", "K2"]);
-  await post("O2", "Idle O", ["--okr"]);
-  await post("O3", "Blocked O", ["--okr"]);
-  await post("B1", "stuck KR", ["--parent", "O3"]);
-  await post("O4", "Other repo O", ["--okr"], "elsewhere");
-  await post("O5", "Gone O", ["--okr", "--force"]);
-  await post("L1", "loose live");
-  await post("L2", "loose ready");
-  await post("L3", "loose stale");
+  await post("O2", "Idle");
+  await post("O3", "Blocked");
+  await post("B1", "stuck kid", ["--parent", "O3"]);
+  await post("O4", "Other repo", [], "elsewhere");
+  await post("O5", "Gone");
+  await post("L1", "lone live");
+  await post("L2", "lone ready");
+  await post("L3", "lone stale");
   await feed(file, ["reply", "K1", "--kind", "evidence", "--cmd", "bun test", "--exit", "0", "--head", "abc1234def", "done"]);
   await feed(file, ["verify", "--repo", "r", "--head", "abc1234", "--cmd", "bun test", "--exit", "0"]);
   for (const [t, term] of [["G1", "t5"], ["L1", "t6"], ["L3", "t7"]]) await feed(file, ["dispatch", t, "--worker", "w", "--terminal", term, "--accept", "go"]);
@@ -892,88 +902,49 @@ async function okrSeed(file) {
   await feed(file, ["withdraw", "O5", "dropped"]);
 }
 
-test("post --okr writes goal: true on the intent only; old intents without goal read as false; --okr --parent exits 2 and writes nothing", async () => {
-  const file = tempFile();
-  expect((await feed(file, ["post", "--repo", "r", "--title", "O", "--thread", "O", "--okr"])).code).toBe(0);
-  expect((await feed(file, ["post", "--repo", "r", "--title", "plain", "--thread", "P"])).code).toBe(0);
-  const bad = await feed(file, ["post", "--repo", "r", "--title", "x", "--thread", "X", "--okr", "--parent", "O"]);
-  expect(bad.code).toBe(2);
-  expect(bad.err).toContain("--okr");
-  const raw = lines(file).map((l) => JSON.parse(l));
-  expect(raw).toHaveLength(2);
-  expect(raw[0].goal).toBe(true);
-  expect("goal" in raw[1]).toBe(false);
-  expect(Object.keys(raw[1])).toHaveLength(19);
-  const old = makeEvent({ thread: "OLD", repo: "r", author: "a", role: "orchestrator", kind: "intent", title: "legacy" });
-  appendFileSync(file, JSON.stringify(old) + "\n");
-  const byId = Object.fromEntries(reduceThreads(await readEvents(file)).map((t) => [t.thread, t.goal]));
-  expect(byId).toEqual({ O: true, P: false, OLD: false });
-  expect(() => makeEvent({ thread: "O", repo: "r", author: "a", role: "worker", kind: "progress", body: "x", goal: true })).toThrow("goal");
-  expect(parseEvents(JSON.stringify({ ...old, id: "z", goal: "yes" }))).toHaveLength(0);
+test("a log from before OKR was removed still reads: goal: true on an old intent is ignored, and ls, show, brief, post and prune run on it", async () => {
+  const file = tempFile(), now = Date.now(), then = now - 3 * 86400e3;
+  const old = (thread, extra) => ({ ...makeEvent({ thread, repo: "r", author: "a", role: "orchestrator", kind: "intent", title: thread + " title", parent_thread: thread === "O" ? null : "O" }, then), ...extra });
+  appendFileSync(file, [old("O", { goal: true }), old("K", { goal: false }), old("ODD", { goal: "yes" })].map((e) => JSON.stringify(e)).join("\n") + "\n");
+  const events = await readEvents(file);
+  expect(events.map((e) => e.thread)).toEqual(["O", "K", "ODD"]);
+  for (const t of reduceThreads(events)) expect("goal" in t).toBe(false);
+  for (const args of [["ls"], ["show", "O"], ["brief"], ["brief", "--json"]]) expect((await feed(file, args, { live: "", now })).code).toBe(0);
+  expect((await feed(file, ["brief"], { live: "", now })).out).toStartWith("L0 brief · all repos\nIDLE 2: K(3d), ODD(3d)\nBLOCKED 0\nLIVE 0\nready 2\n");
+  // An old O is an ordinary parent: a fresh child keeps it, and it goes with its subtree once everything under it is idle.
+  expect((await feed(file, ["post", "--repo", "r", "--title", "new", "--thread", "N", "--parent", "O"], { now })).code).toBe(0);
+  expect("goal" in JSON.parse(lines(file).at(-1))).toBe(false);
+  const picked = (out) => out.split("\n").slice(1).filter(Boolean).map((l) => l.split(" ")[0]).sort();
+  expect(picked((await feed(file, ["prune", "--dry-run"], { live: "", now })).out)).toEqual(["K", "ODD"]);
+  await feed(file, ["withdraw", "N", "no"], { now });
+  expect(picked((await feed(file, ["prune", "--dry-run"], { live: "", now: now + 3 * 86400e3 })).out)).toEqual(["K", "O", "ODD"]);
+  expect(() => makeEvent({ thread: "X", repo: "r", author: "a", role: "orchestrator", kind: "intent", title: "x", goal: true })).toThrow("unknown fields: goal");
 });
 
-test("okr derives KR verified/total, subtree LIVE and BLOCKED, stalls, the O-vs-loose LIVE ratio and the loose footer", async () => {
+test("brief never prints Force, active Os or loose, in text or --json, and loomr okr and post --okr exit 2 and write nothing", async () => {
   const file = tempFile();
-  await okrSeed(file);
-  const r = await feed(file, ["okr", "--repo", "r"], { live: "t5,t6" });
-  expect(r.code).toBe(0);
-  expect(r.out).toBe([
-    "Force: 1/2 LIVE on active Os (1 loose) · active Os 3 · 1 retired hidden, --all shows them",
-    "◎ O3 r 0/1 KR✓ · LIVE 0 · ⟂ 1 · stalled now · Blocked O",
-    "  ⟂ B1 BLOCKED:needs_input stuck KR",
-    "◎ O2 r 0/0 KR✓ · LIVE 0 · stalled now · Idle O",
-    "◎ O1 r 1/2 KR✓ · LIVE 1 · active · Main O",
-    "  ✓ K1 VERIFIED:abc1234 KR one",
-    "  ○ K2 OPEN KR two",
-    "    ● G1 LIVE:t5 grand",
-    "Loose (no O): LIVE 1 · ready 1 · stale 1",
-  ].join("\n") + "\n");
-
-  const later = Date.now() + 3 * 86400000;
-  const view = okrView(reduceThreads(await readEvents(file), ["t5", "t6"]), { repo: "r", now: later });
-  expect(view.okrs.map((o) => [o.thread, o.stalled, o.stalled_for])).toEqual([["O3", true, "3d"], ["O2", true, "3d"], ["O1", false, null]]);
-  expect(view.okrs[2]).toMatchObject({ kr: { verified: 1, total: 2 }, live: 1, blocked: 0, done: false });
-});
-
-test("okr --repo filters, --all adds retired Os, --json parses, and a log with no O says so and exits 0", async () => {
-  const file = tempFile();
-  await okrSeed(file);
-  const every = JSON.parse((await feed(file, ["okr", "--all", "--json"], { live: "t5,t6" })).out);
-  expect(Object.keys(every).sort()).toEqual(["loose", "okrs", "summary"]);
-  expect(every.okrs.map((o) => o.thread).sort()).toEqual(["O1", "O2", "O3", "O4", "O5"]);
-  expect(every.okrs.at(-1)).toMatchObject({ thread: "O5", retired: true, status: "WITHDRAWN", stalled: false });
-  expect(every.summary).toEqual({ live: 2, live_on_o: 1, live_loose: 1, active_o: 4, retired_hidden: 0 });
-  expect(every.loose).toEqual({ live: 1, ready: 1, stale: 1 });
-  expect(Object.keys(every.okrs[0]).sort()).toEqual(["artifacts", "blocked", "children", "done", "kr", "last_active", "live", "repo", "retired", "stalled", "stalled_for", "status", "thread", "title"]);
-  expect((await feed(file, ["okr", "--all"], { live: "t5,t6" })).out).toContain("◎ O5 r 0/0 KR✓ · LIVE 0 · WITHDRAWN · Gone O");
-  const other = JSON.parse((await feed(file, ["okr", "--repo", "elsewhere", "--json"], { live: "" })).out);
-  expect(other.okrs.map((o) => o.thread)).toEqual(["O4"]);
-
-  const done = tempFile();
-  await feed(done, ["post", "--repo", "r", "--title", "Won", "--thread", "W", "--okr"]);
-  await feed(done, ["post", "--repo", "r", "--title", "kr", "--thread", "WK", "--parent", "W"]);
-  await feed(done, ["reply", "WK", "--kind", "evidence", "--cmd", "t", "--exit", "0", "--head", "fedcba98", "ok"]);
-  await feed(done, ["verify", "--repo", "r", "--head", "fedcba98", "--cmd", "t", "--exit", "0"]);
-  expect((await feed(done, ["okr"], { live: "" })).out).toContain("◎ W r 1/1 KR✓ · LIVE 0 · all KR✓, close out · Won");
-
-  const empty = tempFile();
-  for (const f of [empty, (await feed(empty, ["post", "--repo", "r", "--title", "loose", "--thread", "L"]), empty)]) {
-    const r = await feed(f, ["okr"], { live: "" });
+  await treeSeed(file);
+  for (const args of [["brief"], ["brief", "--repo", "r"], ["brief", "--json"]]) {
+    const r = await feed(file, args, { live: "t5,t6" });
     expect(r.code).toBe(0);
-    expect(r.out).toContain("No active O: mark 1-3 current campaigns with loomr post --okr");
+    expect(r.out).not.toMatch(/Force|active Os|\(\d+ loose\)|◎|KR✓|okr/);
   }
-  expect((await feed(tempFile(), ["okr"], { live: "" })).out).toBe("Force: 0/0 LIVE on active Os (0 loose) · active Os 0\nNo active O: mark 1-3 current campaigns with loomr post --okr --repo <r> --title <t>\nLoose (no O): LIVE 0 · ready 0 · stale 0\n");
+  const view = JSON.parse((await feed(file, ["brief", "--json"], { live: "t5,t6" })).out);
+  expect(Object.keys(view).sort()).toEqual(["blocked", "idle", "live", "ready", "repo", "stale"]);
+  const n = lines(file).length;
+  for (const [args, msg] of [[["okr"], "okr"], [["post", "--repo", "r", "--title", "x", "--thread", "X", "--okr"], "--okr"]]) {
+    const r = await feed(file, args);
+    expect(r.code).toBe(2);
+    expect(r.err).toContain(msg);
+  }
+  expect(lines(file)).toHaveLength(n);
+  expect((await feed(file, ["--help"])).out ?? "").not.toMatch(/okr/i);
 });
 
-
-test("reparent hangs a loose thread on an O, moves it O→O and detaches it; ls, show and okr follow at once with no ghost children", async () => {
+test("reparent hangs a top-level thread on a parent, moves it to another and detaches it; ls and show follow at once with no ghost children", async () => {
   const file = tempFile();
-  await okrSeed(file);
-  const okr = async () => JSON.parse((await feed(file, ["okr", "--repo", "r", "--json"], { live: "t5,t6" })).out);
+  await treeSeed(file);
   const snap = async (id) => JSON.parse((await feed(file, ["ls", "--all", "--json"], { live: "t5,t6" })).out).find((t) => t.thread === id);
-  const O = (view, id) => view.okrs.find((o) => o.thread === id);
-  const before = await okr();
-  expect(before.summary).toMatchObject({ live: 2, live_on_o: 1, live_loose: 1 });
   const n = lines(file).length;
 
   const up = await feed(file, ["reparent", "L1", "--parent", "O2", "predates O2"]);
@@ -988,30 +959,21 @@ test("reparent hangs a loose thread on an O, moves it O→O and detaches it; ls,
   const show = (await feed(file, ["show", "O2"], { live: "t5,t6" })).out;
   expect(show.split("\n")[0]).toContain("children:L1");
   expect((await feed(file, ["show", "L1"], { live: "t5,t6" })).out).toMatch(/\[lead\/reparent\] orch@t1 → \^O2\n  predates O2/);
-  let view = await okr();
-  expect(view.summary).toMatchObject({ live: 2, live_on_o: 2, live_loose: 0 });
-  expect(O(view, "O2")).toMatchObject({ kr: { verified: 0, total: 1 }, live: 1, stalled: false, children: [{ thread: "L1", depth: 1 }] });
 
   expect((await feed(file, ["reparent", "L1", "--parent", "O1", "--role", "human"])).code).toBe(0);
   expect((await snap("O2")).children).toEqual([]);
   expect((await snap("O1")).children).toEqual(["K1", "K2", "L1"]);
-  view = await okr();
-  expect(O(view, "O2")).toMatchObject({ kr: { verified: 0, total: 0 }, live: 0, children: [] });
-  expect(O(view, "O1")).toMatchObject({ kr: { verified: 1, total: 3 }, live: 2 });
-  expect(O(view, "O1").children.map((c) => c.thread)).toEqual(["K1", "K2", "G1", "L1"]);
-  expect(view.summary).toMatchObject({ live_on_o: 2, live_loose: 0 });
 
   expect((await feed(file, ["reparent", "L1", "--parent", "none"])).code).toBe(0);
   expect((await snap("L1")).parent_thread).toBe(null);
   expect((await snap("O1")).children).toEqual(["K1", "K2"]);
-  expect((await feed(file, ["ls"], { live: "t5,t6" })).out).toMatch(/^L1 LIVE:t6 r v:abc1234✓ now loose live$/m);
-  expect((await okr()).summary).toEqual(before.summary);
+  expect((await feed(file, ["ls"], { live: "t5,t6" })).out).toMatch(/^L1 LIVE:t6 r v:abc1234✓ now lone live$/m);
   expect((await readEvents(file)).at(-1)).toMatchObject({ kind: "reparent", parent_thread: null, role: "orchestrator" });
 });
 
 test("reparent keeps a blocked thread blocked, dedupes on --idempotency-key, and rejects every bad input with exit 2 and zero events", async () => {
   const file = tempFile();
-  await okrSeed(file);
+  await treeSeed(file);
   await feed(file, ["post", "--repo", "r", "--title", "A", "--thread", "A"]);
   await feed(file, ["post", "--repo", "r", "--title", "B", "--thread", "B", "--parent", "A"]);
   await feed(file, ["post", "--repo", "r", "--title", "C", "--thread", "C", "--parent", "B"]);
@@ -1057,13 +1019,12 @@ async function rollupFeed() {
   };
   const snap = async () => Object.fromEntries(JSON.parse((await feed(file, ["ls", "--all", "--json"], { live: "" })).out).map((t) => [t.thread, t]));
   const ready = async () => JSON.parse((await feed(file, ["ls", "--ready", "--json"], { live: "" })).out).map((t) => t.thread).sort();
-  const kr = async (o = "O") => JSON.parse((await feed(file, ["okr", "--json"], { live: "" })).out).okrs.find((x) => x.thread === o).kr;
-  return { file, post, pass, snap, ready, kr };
+  return { file, post, pass, snap, ready };
 }
 
-test("rollup: O and parents with a non-retired child leave --ready; A is VERIFIED:children once A1 and A2 are, releasing needs and KR✓; a new open child reopens it", async () => {
-  const { file, post, pass, snap, ready, kr } = await rollupFeed();
-  await post("O", ["--okr"]);
+test("rollup: parents with a non-retired child leave --ready; A, then O, is VERIFIED:children once A1 and A2 are, releasing needs; a new open child reopens both", async () => {
+  const { file, post, pass, snap, ready } = await rollupFeed();
+  await post("O");
   await post("A", ["--parent", "O"]);
   await post("A1", ["--parent", "A"]);
   await post("A2", ["--parent", "A"]);
@@ -1076,17 +1037,16 @@ test("rollup: O and parents with a non-retired child leave --ready; A is VERIFIE
   expect(await ready()).toEqual(["A1", "A2", "E"]);
 
   await pass("A1", "a1a1a1a1");
-  expect([(await snap()).A.status, await kr()]).toEqual(["OPEN", { verified: 0, total: 1 }]);
+  expect((await snap()).A.status).toBe("OPEN");
   await pass("A2", "a2a2a2a2");
   let s = await snap();
-  expect([s.A.status, s.A.verified, s.D.needs_open, s.E.status]).toEqual(["VERIFIED:children", true, [], "OPEN"]);
-  expect(await kr()).toEqual({ verified: 1, total: 1 });
+  expect([s.A.status, s.A.verified, s.D.needs_open, s.E.status, s.O.status]).toEqual(["VERIFIED:children", true, [], "OPEN", "VERIFIED:children"]);
   expect(await ready()).toEqual(["D", "E"]);
   expect((await feed(file, ["ls", "--filter", "open", "--json"], { live: "" })).out).not.toContain('"thread":"A"');
 
   await post("A3", ["--parent", "A"]);
   s = await snap();
-  expect([s.A.status, s.A.verified, s.D.needs_open, await kr()]).toEqual(["OPEN", false, ["A"], { verified: 0, total: 1 }]);
+  expect([s.A.status, s.A.verified, s.D.needs_open, s.O.status]).toEqual(["OPEN", false, ["A"], "OPEN"]);
   await feed(file, ["withdraw", "A3", "dropped"]);
   expect((await snap()).A.status).toBe("VERIFIED:children");
   await post("A4");
@@ -1095,8 +1055,8 @@ test("rollup: O and parents with a non-retired child leave --ready; A is VERIFIE
 });
 
 test("rollup: O → A → A1 → A1a propagates bottom-up; a dispatched, evidenced or blocked parent keeps its own rule; a parent cycle stays unverified", async () => {
-  const { file, post, pass, snap, kr } = await rollupFeed();
-  await post("O", ["--okr"]);
+  const { file, post, pass, snap } = await rollupFeed();
+  await post("O");
   await post("A", ["--parent", "O"]);
   await post("A1", ["--parent", "A"]);
   await post("A1a", ["--parent", "A1"]);
@@ -1110,19 +1070,19 @@ test("rollup: O → A → A1 → A1a propagates bottom-up; a dispatched, evidenc
   const s = await snap();
   expect(["A1", "A"].map((id) => s[id].status)).toEqual(["VERIFIED:children", "VERIFIED:children"]);
   expect(["P", "Q", "B"].map((id) => [s[id].status, s[id].verified])).toEqual([["STALE", false], ["STALE", false], ["BLOCKED:needs_input", false]]);
-  expect(await kr()).toEqual({ verified: 1, total: 4 });
+  expect([s.O.status, s.O.verified]).toEqual(["OPEN", false]);
 
   const ev = (thread, kind, extra = {}) => makeEvent({ thread, repo: "r", author: "a", role: "orchestrator", kind, ...extra });
   const loop = reduceThreads([ev("X", "intent", { title: "x", parent_thread: "Y" }), ev("Y", "intent", { title: "y", parent_thread: "X" })]);
   expect(loop.map((t) => [t.thread, t.status, t.verified])).toEqual([["X", "OPEN", false], ["Y", "OPEN", false]]);
 });
 
-test("brief: O lines, BLOCKED/LIVE with cursor, ready/stale top 5 with +N more, --repo and --json, <= 3KB at 40 threads", async () => {
+test("brief: BLOCKED/LIVE with cursor, ready/stale top 5 with +N more, --repo and --json, <= 3KB at 40 threads", async () => {
   const file = tempFile();
   const post = (args) => feed(file, ["post", ...args]);
-  await post(["--repo", "r", "--title", "Win the launch", "--thread", "O1", "--okr"]);
-  await post(["--repo", "r", "--title", "KR done", "--thread", "K1", "--parent", "O1"]);
-  await post(["--repo", "r", "--title", "KR running", "--thread", "K2", "--parent", "O1"]);
+  await post(["--repo", "r", "--title", "Win the launch", "--thread", "O1"]);
+  await post(["--repo", "r", "--title", "kid done", "--thread", "K1", "--parent", "O1"]);
+  await post(["--repo", "r", "--title", "kid running", "--thread", "K2", "--parent", "O1"]);
   await feed(file, ["reply", "K1", "--kind", "evidence", "--cmd", "bun test", "--exit", "0", "--head", "abc1234def", "ok"]);
   await feed(file, ["verify", "--repo", "r", "--head", "abc1234", "--cmd", "bun test", "--exit", "0"]);
   await feed(file, ["dispatch", "K2", "--worker", "w", "--terminal", "tlive", "--accept", "go"]);
@@ -1138,10 +1098,10 @@ test("brief: O lines, BLOCKED/LIVE with cursor, ready/stale top 5 with +N more, 
 
   const out = (await feed(file, ["brief"], { live: "tlive" })).out;
   const lines = out.trimEnd().split("\n");
-  expect(lines[0]).toBe("L0 brief · all repos · Force 1/1 LIVE on active Os (0 loose) · active Os 1");
-  expect(lines[1]).toBe("◎ O1 1/3 KR✓ · LIVE 1 · ⟂ 1 · Win the launch");
+  expect(lines[0]).toBe("L0 brief · all repos");
+  expect(lines[1]).toBe("BLOCKED 1");
   expect(out).toContain("BLOCKED 1\n  B1 BLOCKED:needs_input r cursor:" + b1cursor + " now Needs a call\n");
-  expect(out).toContain("LIVE 1\n  K2 LIVE:tlive r cursor:" + k2cursor + " now KR running\n");
+  expect(out).toContain("LIVE 1\n  K2 LIVE:tlive r cursor:" + k2cursor + " now kid running\n");
   const block = (name) => lines.slice(lines.findIndex((l) => l.startsWith(name + " ")), lines.findIndex((l) => l.startsWith(name + " ")) + 7);
   expect(block("ready")[0]).toBe("ready 8");
   expect(block("ready").slice(1, 6).every((l) => / cursor:e\w+ now /.test(l))).toBe(true);
@@ -1152,11 +1112,10 @@ test("brief: O lines, BLOCKED/LIVE with cursor, ready/stale top 5 with +N more, 
   expect(out).not.toContain("half way"); // L0 never expands bodies
 
   const scoped = (await feed(file, ["brief", "--repo", "other"], { live: "tlive" })).out;
-  expect(scoped).toContain("L0 brief · other · ");
+  expect(scoped).toContain("L0 brief · other\n");
   expect(scoped).toContain("ready 1\n  X1 cursor:");
   expect(scoped).toContain("BLOCKED 0\nLIVE 0\n");
   const view = JSON.parse((await feed(file, ["brief", "--repo", "r", "--json"], { live: "tlive" })).out);
-  expect(view.okrs).toEqual([{ thread: "O1", title: "Win the launch", kr: { verified: 1, total: 3 }, live: 1, blocked: 1 }]);
   expect(view.blocked.map((t) => [t.thread, t.cursor])).toEqual([["B1", b1cursor]]);
   expect([view.ready.count, view.ready.top.length, view.stale.count, view.stale.top.length]).toEqual([7, 5, 6, 5]);
 
@@ -1164,15 +1123,15 @@ test("brief: O lines, BLOCKED/LIVE with cursor, ready/stale top 5 with +N more, 
   const big = tempFile();
   const long = "渐进式披露热启动层编排者上下文压缩恢复钩子全局地图".repeat(3);
   for (let i = 0; i < 40; i++) {
-    await feed(big, ["post", "--repo", "roubao-mainline", "--title", long + i, "--thread", "ROUBAO-LONG-THREAD-" + i, ...(i < 3 ? ["--okr"] : [])]);
+    await feed(big, ["post", "--repo", "roubao-mainline", "--title", long + i, "--thread", "ROUBAO-LONG-THREAD-" + i]);
     if (i % 2) await feed(big, ["dispatch", "ROUBAO-LONG-THREAD-" + i, "--worker", "w", "--terminal", "t" + i, "--accept", "go"]);
-    else if (i >= 3) await feed(big, ["reply", "ROUBAO-LONG-THREAD-" + i, "--kind", "blocked", "--blocked-kind", "awaiting_approval", "pick"]);
+    else await feed(big, ["reply", "ROUBAO-LONG-THREAD-" + i, "--kind", "blocked", "--blocked-kind", "awaiting_approval", "pick"]);
   }
   const live = Array.from({ length: 40 }, (_, i) => "t" + i).join(",");
   for (const args of [["brief"], ["brief", "--repo", "roubao-mainline"]]) {
     const text = (await feed(big, args, { live })).out;
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(3072);
-    expect(text).toContain("BLOCKED 18\n");
+    expect(text).toContain("BLOCKED 20\n");
     expect(text).toMatch(/\+\d+ more/);
     expect(text.trimEnd().split("\n").at(-1)).toBe("L1: loomr show <T> --since <cursor> · L2: loomr body <event_id>");
   }
@@ -1207,35 +1166,18 @@ test("reply --kind evidence --url stores evidence.url sparsely, show prints it, 
   expect(() => makeEvent({ thread: "T", repo: "r", author: "a", role: "worker", kind: "evidence", body: "x", evidence: { cmd: null, exit: null, head: null, summary: null, link: "x" } })).toThrow("evidence keys");
 });
 
-test("okr pins each O's latest 2 artifacts from its non-retired subtree: explicit --url first, deduped, links in cmd/summary as fallback", async () => {
+test("a thread's artifacts are its own latest 2 pins: explicit --url first, newest first, links in cmd/summary as fallback", async () => {
   const file = tempFile();
   const step = async (args) => { expect((await feed(file, args)).code).toBe(0); await Bun.sleep(3); };
-  await step(["post", "--repo", "r", "--title", "官网", "--thread", "O", "--okr"]);
-  for (const k of ["K1", "K2", "R"]) await step(["post", "--repo", "r", "--title", k, "--thread", k, "--parent", "O"]);
-  await step(["post", "--repo", "r", "--title", "grand", "--thread", "G", "--parent", "K2"]);
+  for (const k of ["K1", "K2", "K3"]) await step(["post", "--repo", "r", "--title", k, "--thread", k]);
   await step(["reply", "K1", "--kind", "evidence", "--cmd", "curl https://a.example/x.", "--exit", "0", "--head", "abcdef12", "inferred"]);
-  await step(["reply", "K1", "--kind", "evidence", "--summary", "B 版", "--url", "https://b.example/", "older b"]);
-  await step(["reply", "R", "--kind", "evidence", "--url", "https://retired.example/", "gone"]);
-  await step(["withdraw", "R"]);
-  await step(["reply", "K2", "--kind", "evidence", "--summary", "B 版 again", "--url", "https://b.example/", "newer b"]);
-  await step(["reply", "G", "--kind", "evidence", "--summary", "原型", "--url", "~/proto/index.html", "proto"]);
+  await step(["reply", "K1", "--kind", "evidence", "--summary", "B 版", "--url", "https://b.example/", "explicit"]);
   await step(["reply", "K1", "--kind", "evidence", "--cmd", "curl https://newest-inferred.example/", "--exit", "0", "--head", "abcdef13", "inferred later"]);
-  await step(["post", "--repo", "r", "--title", "老 O", "--thread", "O2", "--okr"]);
-  await step(["post", "--repo", "r", "--title", "kr", "--thread", "O2K", "--parent", "O2"]);
-  await step(["reply", "O2K", "--kind", "evidence", "--summary", "预览 见 https://c.example/p。", "legacy style"]);
-  await step(["post", "--repo", "r", "--title", "空 O", "--thread", "O3", "--okr"]);
-
-  const view = JSON.parse((await feed(file, ["okr", "--json"], { live: "" })).out);
-  const pins = Object.fromEntries(view.okrs.map((o) => [o.thread, o.artifacts.map((a) => [a.url, a.thread, a.explicit, a.href])]));
-  expect(pins.O).toEqual([["~/proto/index.html", "G", true, null], ["https://b.example/", "K2", true, "https://b.example/"]]);
-  expect(pins.O2).toEqual([["https://c.example/p", "O2K", false, "https://c.example/p"]]);
-  expect(pins.O3).toEqual([]);
-  expect(view.okrs.find((o) => o.thread === "O2").artifacts[0].label).toBe("预览 见 。");
-  const text = (await feed(file, ["okr"], { live: "" })).out;
-  expect(text).toContain("◎ O r 0/2 KR✓ · LIVE 0 · stalled now · 官网\n  🔗 原型 · ~/proto/index.html ^G\n  🔗 B 版 again · https://b.example/ ^K2\n  ○ K1");
-  expect(text.split("\n").filter((l) => l.includes("🔗"))).toHaveLength(3);
-  const k1 = reduceThreads(await readEvents(file)).find((t) => t.thread === "K1");
-  expect(k1.artifacts.map((a) => a.url)).toEqual(["https://b.example/", "https://newest-inferred.example/"]);
+  await step(["reply", "K2", "--kind", "evidence", "--summary", "预览 见 https://c.example/p。", "legacy style"]);
+  const pins = Object.fromEntries(reduceThreads(await readEvents(file)).map((t) => [t.thread, t.artifacts.map((a) => [a.url, a.label, a.explicit])]));
+  expect(pins.K1.map(([url]) => url)).toEqual(["https://b.example/", "https://newest-inferred.example/"]);
+  expect(pins.K2).toEqual([["https://c.example/p", "预览 见 。", false]]);
+  expect(pins.K3).toEqual([]);
 });
 
 test("feed.js pinArtifacts/hrefOf match their panel.js twins", () => {
@@ -1245,35 +1187,9 @@ test("feed.js pinArtifacts/hrefOf match their panel.js twins", () => {
   for (const u of ["http://x", "HTTPS://y/z", "javascript:alert(1)", "~/a", "/a", "http://a b", "", null]) expect(hrefOf(u)).toBe(panel.hrefOf(u));
 });
 
-
-test("post --okr caps active Os at 3 per repo: the 4th exits 1 listing them and writes nothing; --force passes; other repos, loose posts and retired Os do not count", async () => {
-  const file = tempFile();
-  const o = (id, repo = "r", extra = []) => feed(file, ["post", "--repo", repo, "--title", "O " + id, "--thread", id, "--okr", ...extra]);
-  for (const id of ["A", "B", "C"]) expect((await o(id)).code).toBe(0);
-  expect((await o("X", "s")).code).toBe(0);
-  const before = lines(file).length;
-  const r = await o("D");
-  expect(r.code).toBe(1);
-  expect(r.err).toContain("okr cap: r already has 3 active Os (max 3)");
-  for (const id of ["A", "B", "C"]) expect(r.err).toContain("◎ " + id + " O " + id);
-  expect(r.err).not.toContain("◎ X");
-  expect(lines(file).length).toBe(before);
-  expect((await feed(file, ["post", "--repo", "r", "--title", "loose", "--thread", "L"])).code).toBe(0);
-  expect((await feed(file, ["post", "--repo", "r", "--title", "kr", "--thread", "K", "--parent", "A"])).code).toBe(0);
-  for (const id of ["Y", "Z"]) expect((await o(id, "s")).code).toBe(0);
-  expect((await o("W", "s")).code).toBe(1);
-  expect((await o("D", "r", ["--force"])).code).toBe(0);
-  expect(reduceThreads(await readEvents(file)).find((t) => t.thread === "D").goal).toBe(true);
-  expect((await o("E")).code).toBe(1);
-  await feed(file, ["withdraw", "A", "达成"]);
-  await feed(file, ["withdraw", "B", "达成"]);
-  expect((await o("E")).code).toBe(0);
-  expect((await o("F")).code).toBe(1);
-});
-
 async function pruneSeed(file) {
   const post = (thread, extra = [], repo = "r") => feed(file, ["post", "--repo", repo, "--title", "t " + thread, "--thread", thread, ...extra]);
-  await post("O", ["--okr"]);
+  await post("O");
   await post("K", ["--parent", "O"]);
   await post("G", ["--parent", "K"]);
   for (const t of ["OPEN1", "STALE1", "LIVE1", "BLOCKED1", "VER1", "FRESH1", "P", "NEEDED"]) await post(t);
@@ -1287,7 +1203,7 @@ async function pruneSeed(file) {
   await feed(file, ["verify", "--repo", "r", "--head", "abc1234", "--cmd", "bun test", "--exit", "0"]);
 }
 
-test("prune withdraws only loose OPEN/STALE non-O threads idle past --older-than; dry-run previews and writes nothing; O subtrees, LIVE, BLOCKED, VERIFIED, fresh and depended-on threads survive", async () => {
+test("prune withdraws OPEN/STALE threads idle past --older-than, whole idle subtrees included; dry-run previews and writes nothing; LIVE, BLOCKED, VERIFIED, fresh and depended-on threads survive", async () => {
   const file = tempFile();
   await pruneSeed(file);
   const later = Date.now() + 3 * 86400e3;
@@ -1296,22 +1212,22 @@ test("prune withdraws only loose OPEN/STALE non-O threads idle past --older-than
   const before = lines(file).length;
   const dry = await feed(file, ["prune", "--dry-run"], { live, now: later });
   expect(dry.code).toBe(0);
-  expect(dry.out).toStartWith("would prune 3 loose threads idle > 48h (dry run, nothing written)\n");
+  expect(dry.out).toStartWith("would prune 6 threads idle > 48h (dry run, nothing written)\n");
   const named = (out) => out.split("\n").slice(1).filter(Boolean).map((l) => l.split(" ")[0]).sort();
-  expect(named(dry.out)).toEqual(["OPEN1", "STALE1", "ZS"]);
+  expect(named(dry.out)).toEqual(["G", "K", "O", "OPEN1", "STALE1", "ZS"]);
   expect(lines(file).length).toBe(before);
-  expect((await feed(file, ["prune", "--older-than", "4d", "--dry-run"], { live, now: later })).out).toBe("nothing to prune: no loose OPEN/STALE thread idle > 4d\n");
+  expect((await feed(file, ["prune", "--older-than", "4d", "--dry-run"], { live, now: later })).out).toBe("nothing to prune: no OPEN/STALE thread idle > 4d\n");
   const r = await feed(file, ["prune", "--older-than", "48h", "--repo", "r"], { live, now: later });
   expect(r.code).toBe(0);
-  expect(r.out).toStartWith("pruned 2 loose threads idle > 48h\n");
-  expect(lines(file).length).toBe(before + 2);
-  const added = (await readEvents(file)).slice(-2);
-  expect(added.map((e) => [e.kind, e.thread, e.body]).sort()).toEqual([["withdraw", "OPEN1", "pruned: stale loose thread > 48h"], ["withdraw", "STALE1", "pruned: stale loose thread > 48h"]]);
+  expect(r.out).toStartWith("pruned 5 threads idle > 48h\n");
+  expect(lines(file).length).toBe(before + 5);
+  const added = (await readEvents(file)).slice(-5);
+  expect(added.map((e) => [e.kind, e.thread, e.body]).sort()).toEqual(["G", "K", "O", "OPEN1", "STALE1"].map((t) => ["withdraw", t, "pruned: stale thread > 48h"]));
   const status = Object.fromEntries(reduceThreads(await readEvents(file), live.split(",")).map((t) => [t.thread, t.status]));
-  expect(status).toMatchObject({ OPEN1: "WITHDRAWN", STALE1: "WITHDRAWN", O: "OPEN", K: "OPEN", G: "OPEN", LIVE1: "LIVE:t6", BLOCKED1: "BLOCKED:needs_input", FRESH1: "OPEN", P: "OPEN", C: "LIVE:t8", NEEDED: "OPEN", NEEDER: "LIVE:t9", ZS: "OPEN" });
+  expect(status).toMatchObject({ OPEN1: "WITHDRAWN", STALE1: "WITHDRAWN", O: "WITHDRAWN", K: "WITHDRAWN", G: "WITHDRAWN", LIVE1: "LIVE:t6", BLOCKED1: "BLOCKED:needs_input", FRESH1: "OPEN", P: "OPEN", C: "LIVE:t8", NEEDED: "OPEN", NEEDER: "LIVE:t9", ZS: "OPEN" });
   expect(status.VER1).toStartWith("VERIFIED:");
   expect((await feed(file, ["prune", "--repo", "r"], { live, now: later })).out).toStartWith("nothing to prune");
-  expect(lines(file).length).toBe(before + 2);
+  expect(lines(file).length).toBe(before + 5);
   expect((await feed(file, ["show", "OPEN1"])).out).toContain("[lead/intent]");
 });
 
@@ -1335,10 +1251,10 @@ test("incremental cache matches full parse/fold across steady reads, trivial/str
     const cold = parseEvents(existsSync(file) ? readFileSync(file, "utf8") : "");
     expect(cached).toEqual(cold);
     expect(reduceThreads(cached, live)).toEqual(reduceThreads(cold, live));
-    expect(okrView(reduceThreads(cached, live), { now })).toEqual(okrView(reduceThreads(cold, live), { now }));
+    expect(briefView(cached, reduceThreads(cached, live), { now })).toEqual(briefView(cold, reduceThreads(cold, live), { now }));
     return cached;
   };
-  await feed(file, ["post", "--repo", "r", "--title", "O1", "--thread", "O1", "--okr"], { now });
+  await feed(file, ["post", "--repo", "r", "--title", "O1", "--thread", "O1"], { now });
   await feed(file, ["post", "--repo", "r", "--title", "K1", "--thread", "K1", "--parent", "O1"], { now: now + 1000 });
   await feed(file, ["dispatch", "K1", "--worker", "w1", "--terminal", "t9", "--accept", "go"], { now: now + 2000 });
   const r1 = await check();
@@ -1400,47 +1316,35 @@ test("brief flags IDLE threads: unfinished, nothing running, not a shell, quiet 
   }
 });
 
-test("journal: verify, withdraw, supersede and prune append one deterministic line per (thread, status) to <feed dir>/journal/YYYY-MM.md", async () => {
-  const file = tempFile(), now = Date.parse("2026-12-09T10:00:00Z"), path = join(file, "..", "journal", "2026-12.md");
+test("closes keep no side ledger: verify, withdraw, supersede and prune create no journal dir beside the feed", async () => {
+  const file = tempFile(), now = Date.parse("2026-12-09T10:00:00Z"), dir = join(file, "..", "journal");
   const f = (args) => feed(file, args, { now });
-  await f(["post", "--repo", "loomr", "--title", "老板视角「交付物」 | 投影视图", "--thread", "V"]);
-  await f(["reply", "V", "--kind", "evidence", "--cmd", "bun test", "--exit", "0", "--head", "aa9020c1234", "--summary", "可点开预览", "--url", "https://preview.example/v", "done"]);
-  await f(["verify", "--repo", "loomr", "--head", "aa9020c", "--cmd", "bun test", "--exit", "1"]);
-  expect(existsSync(path)).toBe(false); // a failing verify closes nothing
-  for (let i = 0; i < 2; i++) await f(["verify", "--repo", "loomr", "--head", "aa9020c", "--cmd", "bun test", "--exit", "0"]);
+  await f(["post", "--repo", "loomr", "--title", "V", "--thread", "V"]);
+  await f(["reply", "V", "--kind", "evidence", "--cmd", "bun test", "--exit", "0", "--head", "aa9020c1234", "--url", "https://preview.example/v", "done"]);
+  expect((await f(["verify", "--repo", "loomr", "--head", "aa9020c", "--cmd", "bun test", "--exit", "0"])).code).toBe(0);
   await f(["post", "--repo", "loomr", "--title", "dropped", "--thread", "W"]);
   await f(["withdraw", "W", "not needed"]);
-  await f(["withdraw", "W", "again"]);
   await f(["post", "--repo", "loomr", "--title", "old plan", "--thread", "S"]);
   await f(["supersede", "S", "--by", "V", "moved"]);
   await f(["post", "--repo", "loomr", "--title", "dusty", "--thread", "D"]);
   await feed(file, ["prune", "--older-than", "1h"], { now: now + 7200e3 });
-  expect(readFileSync(path, "utf8")).toBe([
-    "- 2026-12-09 | V | VERIFIED:aa9020c | 老板视角「交付物」 \\| 投影视图 | https://preview.example/v",
-    "- 2026-12-09 | W | WITHDRAWN | dropped",
-    "- 2026-12-09 | S | SUPERSEDED:V | old plan",
-    "- 2026-12-09 | D | WITHDRAWN | dusty",
-  ].join("\n") + "\n");
-
-  // A ledger that cannot be written never fails the close it follows.
-  const blocked = tempFile();
-  writeFileSync(join(blocked, "..", "journal"), "not a dir");
-  await feed(blocked, ["post", "--repo", "r", "--title", "t", "--thread", "T"]);
-  expect((await feed(blocked, ["withdraw", "T", "x"])).code).toBe(0);
+  expect(existsSync(dir)).toBe(false);
+  expect(reduceThreads(await readEvents(file)).find((t) => t.thread === "V").artifacts[0].url).toBe("https://preview.example/v"); // --url still pins the card
 });
 
-test("skills: both SKILL.md stay short, share the launch prompt's axis verbatim, carry the deliverable, exception, WIP, low-water and --url rules, and name no model ID", async () => {
+test("skills: both SKILL.md stay short, share the launch prompt's axis verbatim, carry the deliverable, exception, routing, low-water and --url rules, and name no model ID", async () => {
   const { firstPrompt } = await import("../cli/launch.js");
   const read = (n) => readFileSync(join(import.meta.dir, "../skills", n, "SKILL.md"), "utf8");
   const orch = read("lead"), worker = read("loomr"), axis = firstPrompt("T", "").split("\n")[1];
   expect(orch.trimEnd().split("\n").length).toBeLessThanOrEqual(32);
   expect(worker.trimEnd().split("\n").length).toBeLessThanOrEqual(24);
   for (const s of [orch, worker]) expect(s).toContain("> " + axis);
-  for (const k of ["Own boundaries", "Mission Command", "Management by Exception", "Reversible decisions", "experiment", "taste preferences", "event-sourced `decision`", "deliverable a human cares about", "Artifact-centric", "--parent", "WIP limit: 3 active Os per repo", "Reconcile `IDLE`", "withdraw", "user's pick always wins", "Progressive disclosure", "/compact", "low water", "`HEAD`-bound attestation", "2-round verification circuit breaker", "journal/YYYY-MM.md"]) expect(orch).toContain(k);
+  for (const k of ["Own boundaries", "Mission Command", "Management by Exception", "Reversible decisions", "experiment", "taste preferences", "event-sourced `decision`", "deliverable a human cares about", "Artifact-centric", "--parent", "Route by capability", "Reconcile `IDLE`", "withdraw", "user's pick always wins", "Progressive disclosure", "/compact", "low water", "`HEAD`-bound attestation", "2-round verification circuit breaker"]) expect(orch).toContain(k);
   expect(orch.split("\n").find((l) => l.startsWith("1. "))).toMatch(/hard boundaries.*disjoint `OWNS` \/ `MUST NOT TOUCH`/);
   // A decision made in Chat lands in the feed, or the blocked card would stay in every Inbox.
   expect(orch.split("\n").find((l) => l.startsWith("2. "))).toMatch(/`blocked`.*Chat.*`loomr reply <T> --kind decision`.*`withdraw` in the feed.*never a bare `hc send`/);
   expect(orch).not.toMatch(/gemini|opus|sonnet|gpt-|neon/i);
+  for (const p of ["skills/lead/SKILL.md", "skills/loomr/SKILL.md", "AGENT.md", "RECIPE.md"]) expect(readFileSync(join(import.meta.dir, "..", p), "utf8")).not.toMatch(/\bokrs?\b|active Os?\b|\bForce:? \d|WIP limit/i);
   for (const k of ["--url", "delivered outcome in plain words", "PR"]) expect(worker).toContain(k);
 });
 
@@ -1483,39 +1387,43 @@ test("blocked survives orchestrator/worker progress and worker evidence; decisio
   expect(await status()).toMatch(/^VERIFIED:abc1234/);
 });
 
-test("an idle/done hc terminal whose worker already handed in evidence leaves Active for Recent; working, re-dispatch or a bare id set keep it Active", async () => {
+test("Live is hc's working; an idle/done terminal is Unverified whatever it handed in; without hc status a live terminal counts until its worker hands in evidence", async () => {
   const file = tempFile();
   await seed(file);
   let hcStatus = "working";
   const exec = async (cmd) => (cmd.includes("ls") ? { code: 0, stdout: JSON.stringify({ terminals: [{ address: "t9", state: "live", status: hcStatus }] }), stderr: "" } : { code: 0, stdout: "", stderr: "" });
   const now = Date.now();
   const snapC = async (opts = { exec }) => JSON.parse((await feed(file, ["ls", "--json"], opts)).out).find((t) => t.thread === "C");
+  const bareC = () => snapC({ live: "t9" });
   const groupOf = (t) => Object.entries(panel.deliverableGroups([t], new Map(), { now })).find(([, v]) => Array.isArray(v) && v.some((c) => c.thread.thread === "C"))?.[0];
   await feed(file, ["reply", "C", "--kind", "evidence", "--cmd", "bun test", "--exit", "0", "--head", "abc1234def", "done"], { author: "w1", terminal: "t9" });
   await feed(file, ["reply", "C", "--kind", "progress", "--role", "orchestrator", "note"]);
   let c = await snapC();
   expect(c).toMatchObject({ status: "LIVE:t9", terminal_status: "working" });
   expect(c.delivered_at).toBeTruthy();
-  expect(groupOf(c)).toBe("inProgress");
+  expect(groupOf(c)).toBe("live");
   for (const s of ["idle", "done"]) {
     hcStatus = s;
     c = await snapC();
     expect(c).toMatchObject({ status: "LIVE:t9", terminal_status: s });
-    expect(groupOf(c)).toBe("recent");
+    expect(groupOf(c)).toBe("unverified");
   }
-  const bare = await snapC({ live: "t9" });
+  const bare = await bareC();
   expect(bare.terminal_status).toBeNull();
-  expect(groupOf(bare)).toBe("inProgress");
+  expect(groupOf(bare)).toBe("unverified");
   await feed(file, ["reply", "C", "--kind", "reply", "--role", "human", "one more fix"]);
   c = await snapC();
   expect(c.delivered_at).toBeNull();
-  expect(groupOf(c)).toBe("inProgress");
+  expect(groupOf(c)).toBe("unverified"); // a done terminal is not working, even with a fresh ask
+  expect(groupOf(await bareC())).toBe("live");
   await feed(file, ["reply", "C", "--kind", "evidence", "--cmd", "bun test", "--exit", "0", "--head", "abc1234def", "fixed"], { author: "w1", terminal: "t9" });
-  expect(groupOf(await snapC())).toBe("recent");
+  expect(groupOf(await bareC())).toBe("unverified");
   await feed(file, ["dispatch", "C", "--worker", "w1", "--terminal", "t9", "--force", "--accept", "redo"]);
-  c = await snapC();
+  c = await bareC();
   expect(c.delivered_at).toBeNull();
-  expect(groupOf(c)).toBe("inProgress");
+  expect(groupOf(c)).toBe("live");
+  hcStatus = "working";
+  expect(groupOf(await snapC())).toBe("live");
 });
 
 test("relatedThreads: same-repo parent, then needs, then verified/evidenced siblings newest first; capped at 3, deduped, never cross-repo or retired", async () => {
@@ -1621,7 +1529,7 @@ test("worker clock: FEED_THREAD worker gets wall-clock, elapsed, idle and 1h cac
 
 test("post rejects a stray positional (a thread id missing its --thread) with exit 2 and writes nothing", async () => {
   const file = tempFile();
-  for (const args of [["post", "MY-THREAD", "--repo", "r", "--title", "t"], ["post", "--repo", "r", "--title", "t", "MY-THREAD"], ["post", "--okr", "MY-THREAD", "--repo", "r", "--title", "t"]]) {
+  for (const args of [["post", "MY-THREAD", "--repo", "r", "--title", "t"], ["post", "--repo", "r", "--title", "t", "MY-THREAD"]]) {
     const res = await feed(file, args);
     expect([res.code, res.err]).toEqual([2, "post takes no positional arguments — pass --thread <id> (got: MY-THREAD)"]);
   }

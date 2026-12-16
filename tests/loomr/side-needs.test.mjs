@@ -4,7 +4,7 @@ import { fake, log, reset } from "./stub/herdr.mjs";
 import { textOf, byId } from "./stub/ui.mjs";
 import { fakeCx } from "./fake-cx.mjs";
 import { agent, space } from "./fixtures.mjs";
-import { SideView, tabMarks } from "../../mods/loomr/side.js";
+import { SideView } from "../../mods/loomr/side.js";
 import { KEY_AGENT } from "../../mods/loomr/state.js";
 
 const tab = (id, status) => ({ id, status });
@@ -16,9 +16,14 @@ beforeEach(() => {
   fake.agents = [agent("t1", "blocked", { tab_name: "fix login" }), agent("t2", "working"), agent("t3", "blocked", { space: "sp2", space_name: "api" })];
 });
 
-test("tab marks: up to 5 shown, else 3 and +N", () => {
-  assert.equal(tabMarks([tab(1, "done"), tab(2, null)]).shown.length, 1);
-  assert.deepEqual([tabMarks(Array(6).fill(tab(1, "done"))).shown.length, tabMarks(Array(6).fill(tab(1, "done"))).more], [3, 3]);
+test("workspace rows: fold, one status mark, name, then only the red !; no row of tab marks at the right", () => {
+  const el = new SideView(fakeCx()).render(fakeCx());
+  const ids = (id) => byId(el, `space-${id}`).kids.map((k) => k._a.id);
+  assert.deepEqual(ids("sp1"), ["space-sp1-fold", "space-status-sp1", "space-name-sp1"]);
+  assert.deepEqual(ids("sp2"), ["space-sp2-fold", "space-status-sp2", "space-name-sp2"]);
+  assert.match(byId(el, "space-status-sp1").kids[0]._a.path, /spinner/);
+  assert.equal(byId(el, "space-status-sp2").kids.length, 1, "six done tabs, one check");
+  assert.match(byId(el, "space-status-sp2").kids[0]._a.path, /check/);
 });
 
 test("workspace rows: the plain name, no two-letter monogram badge; the active one in a heavier weight", () => {
@@ -37,7 +42,7 @@ test("side: no Needs you or Overview rows; one row per space + vertical tabs; cl
   assert.equal(byId(el, "side-overview"), null, "Overview removed");
   assert.equal(byId(el, "update-line"), null, "update line removed");
   assert.ok(byId(el, "side-tabs"), "vertical tabs under active space");
-  assert.match(textOf(byId(el, "space-sp2")), /\+3/);
+  assert.equal(textOf(byId(el, "space-sp2")), "api", "no +N");
   byId(el, "space-sp2")._h.on_click({}, fakeCx());
   assert.deepEqual(log.run.slice(-2), [["space.select", { id: "sp2" }], ["layout.select", { stack: "screen", child: "chat" }]]);
   assert.equal(fake.shared[KEY_AGENT], null, "the chat starts at that workspace's first agent");

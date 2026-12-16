@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run, readEvents } from "../cli/feed.js";
 import { serve } from "../cli/serve.js";
-import { enqueueNotification, flushNotifyQueue, recordRawSend, wasRawSent, formatMergedNotification, queuePath, pidPath, serveAlive, feedThreads } from "../cli/notify-queue.js";
+import { enqueueNotification, flushNotifyQueue, holds, recordRawSend, wasRawSent, formatMergedNotification, queuePath, pidPath, serveAlive, feedThreads } from "../cli/notify-queue.js";
 
 // hc fake: 'ls' lists every terminal in `status` as live with that status; 'send' is recorded.
 function fakeHc(status = {}) {
@@ -116,6 +116,33 @@ test("flushNotifyQueue: empty is free; waits while working; merges once idle; ma
   expect(await flushNotifyQueue({ file, exec: hc.exec })).toEqual({ sent: 0, dropped: 1, pending: 0 });
   expect(hc.sends()).toEqual([]);
   expect(queued(file)).toEqual([]);
+});
+
+test("flushNotifyQueue: a lead asking a question or a permission (blocked) is held like working, then gets one merged line", async () => {
+  const { file, hc, evidence } = await setup(["A", "B"]);
+  markServe(file);
+  await evidence("A", "a1"); await evidence("B", "b1");
+  hc.status.t1 = "blocked"; hc.calls.length = 0;
+  expect(await flushNotifyQueue({ file, exec: hc.exec })).toEqual({ sent: 0, dropped: 0, pending: 2 });
+  expect(hc.sends()).toEqual([]);
+  expect(queued(file).map((i) => i.thread)).toEqual(["A", "B"]);
+  for (const s of ["idle", "done"]) {
+    if (s === "done") { hc.status.t1 = "working"; await evidence("A", "a2"); hc.status.t1 = "blocked"; expect((await flushNotifyQueue({ file, exec: hc.exec })).sent).toBe(0); }
+    hc.status.t1 = s; hc.calls.length = 0;
+    const r = await flushNotifyQueue({ file, exec: hc.exec });
+    expect(r).toEqual({ sent: s === "idle" ? 2 : 1, dropped: 0, pending: 0 });
+    expect(hc.sends()).toEqual([["send", "t1", s === "idle" ? "<loomr> 2 threads evidence ready: A (a1) · B (b1) · loomr show <T>" : "<loomr> A evidence ready (a2) · loomr show A"]]);
+    expect(queued(file)).toEqual([]);
+  }
+  // Still blocked past maxWaitMs: the existing fallback sends, as for working.
+  hc.status.t1 = "working"; await evidence("B", "b2"); hc.status.t1 = "blocked"; hc.calls.length = 0;
+  expect((await flushNotifyQueue({ file, exec: hc.exec, now: Date.now(), maxWaitMs: 60_000 })).pending).toBe(1);
+  expect(await flushNotifyQueue({ file, exec: hc.exec, now: Date.now() + 61_000, maxWaitMs: 60_000 })).toEqual({ sent: 1, dropped: 0, pending: 0 });
+  expect(hc.sends()).toEqual([["send", "t1", "<loomr> B evidence ready (b2) · loomr show B"]]);
+});
+
+test("holds: working and blocked wait; idle, done and unknown statuses take the notice", () => {
+  expect(["working", "blocked", "idle", "done", null, undefined, "live"].map(holds)).toEqual([true, true, false, false, false, false, false]);
 });
 
 test("a failed send keeps the items for the next flush", async () => {

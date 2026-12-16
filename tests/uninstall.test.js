@@ -30,7 +30,7 @@ function snapshot(home, roots = [".claude", ".codex", ".gemini", ".agents", ".co
 function sandbox() {
   const root = mkdtempSync(join(tmpdir(), "loomr-uninstall-"));
   const src = join(root, "src"), home = join(root, "home"), herdr = join(home, ".config/herdr-app"), mod = join(src, "mods/loomr");
-  for (const p of ["cli", "mods", "layouts", "themes", "skills", "web/dist", "install.sh", "uninstall.sh", "package.json"]) cpSync(join(REPO, p), join(src, p), { recursive: true });
+  for (const p of ["cli", "mods", "layouts", "skills", "web/dist", "install.sh", "uninstall.sh", "package.json"]) cpSync(join(REPO, p), join(src, p), { recursive: true });
   mkdirSync(join(src, "bin"), { recursive: true });
   const log = join(root, "launchctl.log"), stub = join(root, "launchctl");
   write(stub, "#!/bin/sh\necho \"$*\" >> " + JSON.stringify(log) + "\n");
@@ -65,9 +65,7 @@ function seedUser(b) {
 }
 
 const LINKS = [".local/bin/loomr", ".local/bin/loom", ".local/bin/feed", ".claude/skills/loomr", ".claude/skills/lead", ".agents/skills/loomr", ".agents/skills/lead",
-  ...["loomr", "spec01-pane", "spec01-panel", "spec01-rail", "spec01-tabs"].map((m) => ".config/herdr-app/mods/" + m),
-  ...["loomr", "loomr-flockbook", "spec01", "glass", "linear-light"].map((l) => ".config/herdr-app/layouts/" + l + ".json"),
-  ...["spec01", "glass", "linear-light", "linear-dark"].map((t) => ".config/herdr-app/themes/" + t + ".json")];
+  ".config/herdr-app/mods/loomr", ".config/herdr-app/mods/spec01-panel", ".config/herdr-app/layouts/loomr.json"];
 const hooksOf = (home) => JSON.parse(readFileSync(join(home, ".claude/settings.json"), "utf8")).hooks;
 const loomrHooks = (home) => Object.values(hooksOf(home) ?? {}).flat().flatMap((e) => e.hooks).filter((h) => /loomr guard/.test(h.command));
 
@@ -79,10 +77,14 @@ beforeAll(() => {
   seedUser(b);
   baseline = snapshot(b.home);
   outs.install1 = b.sh("install.sh");
-  // What Herdr / loomr produce after install: the patched loomr-flockbook copy (marked), mod state, a launchd service, history.
+  outs.install2 = b.sh("install.sh");
+  outs.keys = Object.keys(JSON.parse(readFileSync(join(b.herdr, "keys.json"), "utf8")));
+  // What an older install left and Herdr / loomr produce after install: the marked loomr-flockbook copy and its keys,
+  // mod state, a launchd service, history.
   write(join(b.herdr, "mods/loomr-flockbook/.loomr-flockbook"), "built from " + b.herdr + "/mods/flockbook\n");
   write(join(b.herdr, "mods/loomr-flockbook/main.js"), "export default {};\n");
-  outs.install2 = b.sh("install.sh");
+  const keys = JSON.parse(readFileSync(join(b.herdr, "keys.json"), "utf8"));
+  write(join(b.herdr, "keys.json"), j2({ ...keys, "layout:loomr-flockbook": { "cmd-b": "loomr-flockbook.sidebar" } }));
   for (const d of ["loomr", "loomr-flockbook", "spec01-panel"]) write(join(b.herdr, "data", d, "state.json"), "{}\n");
   const shared = JSON.parse(readFileSync(join(b.herdr, "shared.json"), "utf8"));
   write(join(b.herdr, "shared.json"), JSON.stringify({ ...shared, layout: "loomr", "loomr.guarded": { ids: ["t1"] }, "spec01.feedTick": 1, "loomr-flockbook.screen": "chat" }));
@@ -103,9 +105,42 @@ test("install.sh in the sandbox put every artifact in place (the fixture uninsta
   expect(installed[".config/herdr-app/layouts/loomr.json"]).toBe("L:" + join(b.src, "layouts/loomr.json"));
   expect(loomrHooks(b.home).map((h) => h.command)).toEqual(["guard", "guard stop", "guard brief"].map((s) => b.home + "/.local/bin/loomr " + s));
   for (const [p, a, user] of AGENT_FILES) for (const s of [a, user]) expect([p, s, installed[p].split(s).length]).toEqual([p, s, 2]);
-  expect(Object.keys(JSON.parse(readFileSync(join(b.herdr, "keys.json"), "utf8")))).toEqual(["global", "layout:flockbook", "layout:loomr-flockbook", "layout:loomr"]);
+  expect(outs.keys).toEqual(["global", "layout:flockbook", "layout:loomr"]);
+  expect(readdirSync(join(b.herdr, "layouts")).sort()).toEqual(["flockbook.json", "loomr.json"]);
+  expect(readdirSync(join(b.herdr, "themes"))).toEqual(["mine.json"]);
   expect(existsSync(join(b.src, "bin/loomr"))).toBe(true);
 });
+
+test("install prunes what an older install left: links into this checkout to what it no longer has, the gitignored files in a deleted mod, the marked loomr-flockbook copy", () => {
+  const s = sandbox(), h = s.herdr;
+  const old = [["layouts/glass.json", "layouts/glass.json"], ["themes/spec01.json", "themes/spec01.json"], ["mods/spec01-rail", "mods/spec01-rail"], ["mods/spec01-tabs", "mods/spec01-tabs"], ["mods/spec01-pane", "mods/spec01-pane"]];
+  for (const [at, to] of old) { mkdirSync(join(h, at, ".."), { recursive: true }); symlinkSync(join(s.src, to), join(h, at)); }
+  // What git pull leaves of a deleted mod in an old checkout: the gitignored kit/ install.sh copied and Herdr's editor files.
+  for (const m of ["spec01-rail", "spec01-tabs"]) for (const f of ["kit/tokens.js", "kit/skins.js", "gpui-kit.d.ts", "jsconfig.json"]) write(join(s.src, "mods", m, f), "x\n");
+  write(join(s.src, "mods/spec01-tabs/notes.md"), "mine\n");
+  symlinkSync("/elsewhere/layouts/gone.json", join(h, "layouts/gone.json"));
+  write(join(h, "mods/loomr-flockbook/.loomr-flockbook"), "built\n");
+  write(join(h, "mods/loomr-flockbook/main.js"), "export default {};\n");
+  const r = s.sh("install.sh");
+  expect(r.code).toBe(0);
+  for (const [at] of old) {
+    expect(lstatSync(join(h, at), { throwIfNoEntry: false })).toBeUndefined();
+    expect(r.out).toContain("pruned " + join(h, at));
+  }
+  expect(existsSync(join(h, "mods/loomr-flockbook"))).toBe(false);
+  expect(r.out).toContain("pruned " + join(h, "mods/loomr-flockbook"));
+  // The checkout: the deleted mods' generated files go, an empty folder too; a file that is not generated stays, folder and all.
+  expect(existsSync(join(s.src, "mods/spec01-rail"))).toBe(false);
+  expect(readdirSync(join(s.src, "mods/spec01-tabs"))).toEqual(["notes.md"]);
+  // install.sh owns kit/'s .js files; Herdr may add its own (gpui-kit.d.ts) beside them in a real checkout.
+  expect(readdirSync(join(s.src, "mods/spec01-panel/kit")).filter((f) => f.endsWith(".js")).sort()).toEqual(["skins.js", "tokens.js"]);
+  expect(existsSync(join(s.src, "mods/spec01-kit/tokens.js"))).toBe(true);
+  // A second run has nothing left to prune.
+  const again = s.sh("install.sh");
+  expect([again.code, again.out]).toEqual([0, expect.not.stringContaining("pruned")]);
+  expect(readlinkSync(join(h, "layouts/gone.json"))).toBe("/elsewhere/layouts/gone.json");
+  expect(readlinkSync(join(h, "layouts/loomr.json"))).toBe(join(s.src, "layouts/loomr.json"));
+}, 120_000);
 
 test("the old orchestrator skill link: install prunes the one into this checkout, uninstall drops a leftover; a foreign one stays", () => {
   const s = sandbox(), old = [".claude", ".agents"].map((d) => join(s.home, d, "skills/orchestrator")), theirs = join(s.home, ".claude/skills/theirs");
@@ -195,7 +230,7 @@ test("look-alikes that are not loomr's are kept: real dirs/files, foreign symlin
   const r2 = s.sh("uninstall.sh");
   expect(r2.code).toBe(0);
   expect(snapshot(s.home)).toEqual({ ...before, ".claude/settings.json": "F:{}\n" });
-  for (const p of ["mods/spec01-pane", "mods/loomr-flockbook", "layouts/glass.json", "themes/spec01.json"]) expect(r2.out).toContain("keep   " + join(h, p));
+  for (const p of ["mods/spec01-pane", "mods/loomr-flockbook", "themes/spec01.json"]) expect(r2.out).toContain("keep   " + join(h, p));
   expect(r2.out).toContain("keep   " + join(s.home, ".local/bin/feed"));
 });
 

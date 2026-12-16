@@ -28,10 +28,7 @@ export function clip(text, max) {
 
 export const isPending = (t) => t.status.startsWith("BLOCKED");
 export const isLive = (t) => t.status.startsWith("LIVE");
-// A LIVE terminal that already handed in evidence and sits idle/done is not working: only with real runtime status
-// (terminal_status from hc); a bare id set leaves terminal_status null and the thread stays live.
-export const isIdleDelivered = (t) => isLive(t) && Boolean(t.delivered_at) && /^(idle|done)$/.test(String(t.terminal_status ?? ""));
-export const isReady = (t) => !t.retired && !t.goal && !t.shell && t.status === "OPEN" && t.needs_open.length === 0;
+export const isReady = (t) => !t.retired && !t.shell && t.status === "OPEN" && t.needs_open.length === 0;
 export const isStale = (t) => !t.retired && t.status === "STALE";
 export const pendingOf = (threads) => threads.filter(isPending);
 export const choicesOf = (t) => (t.blocked_options ?? []).map((o) => ({ label: String(o.label), recommended: o.recommended === true }));
@@ -60,26 +57,33 @@ export function scopeChips(threads, picked = null) {
 
 export const receiptOf = (ok, text, now = Date.now()) => ({ ok, text, until: now + RECEIPT_MS });
 export const liveReceipt = (r, now = Date.now()) => (r && now < r.until ? r : null);
-export const markOf = (s) => (/^(WITHDRAWN|SUPERSEDED)/.test(s) ? "⊘" : s.startsWith("VERIFIED") ? "✓" : s.startsWith("LIVE") ? "●" : s.startsWith("BLOCKED") ? "⟂" : "○");
-export const statusLed = (s) => (s.startsWith("BLOCKED") ? "blocked" : s.startsWith("LIVE") ? "working" : s.startsWith("VERIFIED") ? "done" : "idle");
-// terminalStatus: hc's runtime status of the bound terminal. A live worker stuck on a terminal prompt (permission, trust)
-// reads as a loud Blocked, never a calm Live: terminal marks it so the badge can say where to look.
-export function taskStatus(s, terminalStatus = null) {
-  const v = String(s ?? "");
-  if (v.startsWith("BLOCKED")) return { label: "Blocked", tone: "blocked" };
-  if (v.startsWith("LIVE")) return terminalStatus === "blocked" ? { label: "Blocked", tone: "blocked", terminal: true } : { label: "Live", tone: "working" };
-  if (v.startsWith("VERIFIED")) return { label: "Verified", tone: "done" };
-  if (v === "STALE") return { label: "Stalled", tone: "idle" };
-  if (/^(WITHDRAWN|SUPERSEDED)/.test(v)) return { label: "Retired", tone: "idle" };
-  return { label: "Queued", tone: "idle" };
+// A thread shows one of three states, all derived by loomr, none kept by an agent:
+// Live: a worker is working on it right now (Liveness). hc reports that as terminal_status "working". With no runtime
+//   status (rex, FEED_LIVE, hc before its first report) a live terminal counts until its worker hands in evidence or asks (blocked).
+// Verified: a passing verify in the repo names its evidence head, or every child is verified (Attestation). Evidence alone never is.
+// Unverified: neither. A retired thread has no state: it is hidden.
+export const STATES = Object.freeze({
+  live: Object.freeze({ label: "Live", tone: "working" }),
+  unverified: Object.freeze({ label: "Unverified", tone: "unverified" }),
+  verified: Object.freeze({ label: "Verified", tone: "done", mark: "✓" }),
+});
+export const isWorking = (t) => t.terminal_status === "working" || (t.terminal_status == null && isLive(t) && !t.delivered_at);
+export const isVerified = (t) => t?.verified === true;
+export const threadState = (t) => (isWorking(t) ? "live" : isVerified(t) ? "verified" : "unverified");
+// Blocked is no state but a flag over one: the thread asks you (Inbox), or its terminal waits on a prompt (permission, trust).
+export const terminalBlocked = (t) => t.terminal_status === "blocked";
+// The badge: a flag outranks the state, so an ask reads loud, never a calm Live; terminal marks where to look.
+export function taskStatus(t) {
+  if (isPending(t)) return { label: "Blocked", tone: "blocked" };
+  if (terminalBlocked(t)) return { label: "Blocked", tone: "blocked", terminal: true };
+  return STATES[threadState(t)];
 }
-export const terminalBlocked = (t) => isLive(t) && t.terminal_status === "blocked";
-// The badge a Threads card shows: snooze countdown while snoozed, Done for a delivered Recent, else the thread's own status.
+export const statusLed = (t) => taskStatus(t).tone;
+// The badge a Threads card shows: the snooze countdown while snoozed, else the thread's own. Web and Herdr both draw from this.
 export function cardStatus(c, group = null, now = Date.now()) {
-  const t = c.thread, grp = group ?? c.group ?? null;
+  const grp = group ?? c.group ?? null;
   if (grp === "snoozed" && c.snoozedUntil) return { label: snoozeLeft(c.snoozedUntil, now), tone: "idle" };
-  if (grp === "recent" && !String(t.status).startsWith("VERIFIED")) return { label: "Done", tone: "done" };
-  return taskStatus(t.status, t.terminal_status);
+  return taskStatus(c.thread);
 }
 // A verified or retired thread's terminal is spent: show @terminal only while it may still be live (a runtime status says so).
 const SETTLED_RE = /^(VERIFIED|WITHDRAWN|SUPERSEDED)/;
@@ -95,14 +99,13 @@ export function pastWorker(t, e = null, events = []) {
   const name = t?.worker || (by ? handleOf(by) : null);
   return name && name !== "?" ? name : null;
 }
-export const verifiedMark = (t) => (String(t?.status ?? "").startsWith("VERIFIED") ? "✓" : null);
-// Only Active (and Inbox hits in search) show full cards; every other Threads group is one title row until clicked.
-export const COMPACT_GROUPS = new Set(["recent", "stalled", "snoozed", "archived", "queued"]);
+// Only Live (and Inbox hits in search) show full cards; every other Threads group is one title row until clicked.
+export const COMPACT_GROUPS = new Set(["unverified", "verified", "snoozed"]);
 export const isCompactGroup = (g) => COMPACT_GROUPS.has(g);
-// One collapsed row: the title, a status dot (label as its tooltip) and a time: the snooze countdown while snoozed, else age.
+// One collapsed row: the title, a status dot or the verified ✓ (label as its tooltip) and a time: the snooze countdown while snoozed, else age.
 export function compactRow(c, group = null, now = Date.now()) {
   const t = c.thread, grp = group ?? c.group ?? null, st = cardStatus(c, grp, now);
-  return { title: t.title ?? t.thread, label: st.label, tone: st.tone, time: grp === "snoozed" && c.snoozedUntil ? st.label : age(t.updated, now), mark: verifiedMark(t) };
+  return { title: t.title ?? t.thread, label: st.label, tone: st.tone, time: grp === "snoozed" && c.snoozedUntil ? st.label : age(t.updated, now), mark: st.mark ?? null };
 }
 export const blockedTag = (k) => (k === "awaiting_approval" ? "Approval" : "Needs input");
 
@@ -116,80 +119,9 @@ export function pinArtifacts(list, max = 2) {
   }
   return out;
 }
-export function pinsOf(tree) {
-  const all = [];
-  for (const t of tree) if (!t.retired && t.artifacts?.length) all.push(...t.artifacts);
-  return all.length ? pinArtifacts(all) : [];
-}
 export const hrefOf = (url) => (/^https?:\/\/[^\s]+$/i.test(String(url ?? "")) ? url : null);
 export const openTarget = (url, home) => { const u = String(url ?? ""); return hrefOf(u) ?? (u.startsWith("/") ? u : u.startsWith("~/") ? home + u.slice(1) : null); };
-export const pinText = (a) => (a.label ? clip(a.label, 40) + " · " : "") + a.url;
 
-const walkSub = (byId, id) => {
-  const seen = new Set([id]), out = [];
-  const walk = (tid, depth) => {
-    for (const c of byId.get(tid)?.children ?? []) {
-      const node = !seen.has(c) && byId.get(c);
-      if (!node) continue;
-      seen.add(c); out.push({ t: node, depth }); walk(c, depth + 1);
-    }
-  };
-  walk(id, 1);
-  return out;
-};
-export const descendantsOf = (threads, id) => walkSub(new Map(threads.map((t) => [t.thread, t])), id);
-
-export function buildOkr(snapshots, { repo = null, all = false } = {}) {
-  const scope = repo ? snapshots.filter((t) => t.repo === repo) : snapshots;
-  const goals = [];
-  for (const t of scope) if (t.goal && !t.parent_thread) goals.push(t);
-  let byId = null;
-  if (goals.length) { byId = new Map(); for (const t of scope) byId.set(t.thread, t); }
-  const onO = new Set(), okrs = [];
-  let hidden = 0, activeO = 0;
-  for (const o of goals) {
-    if (o.retired && !all) { hidden++; continue; }
-    if (!o.retired) activeO++;
-    const sub = walkSub(byId, o.thread);
-    const tree = [o];
-    let total = 0, verified = 0, live = isLive(o) ? 1 : 0, blocked = isPending(o) ? 1 : 0, last = o.updated;
-    if (!o.retired) onO.add(o.thread);
-    for (const s of sub) {
-      const t = s.t;
-      tree.push(t);
-      if (!o.retired) onO.add(t.thread);
-      if (s.depth === 1 && !t.retired) { total++; if (t.verified) verified++; }
-      if (isLive(t)) live++;
-      if (isPending(t)) blocked++;
-      if (t.updated > last) last = t.updated;
-    }
-    okrs.push({ o, sub, verified, total, live, blocked, last, stalled: !o.retired && !live && verified < Math.max(1, total), done: !o.retired && !live && total > 0 && verified === total, artifacts: pinsOf(tree) });
-  }
-  const rank = (x) => (x.o.retired ? 4 : x.blocked ? 0 : x.stalled ? 1 : x.live ? 2 : 3);
-  okrs.sort((a, b) => rank(a) - rank(b) || (rank(a) === 1 ? (a.last < b.last ? -1 : 1) : (a.last < b.last ? 1 : -1)));
-  let liveTotal = 0, liveOnO = 0, looseLive = 0, looseReady = 0, looseStale = 0;
-  for (const t of scope) {
-    const l = isLive(t), inO = onO.size > 0 && onO.has(t.thread);
-    if (l) { liveTotal++; if (inO) liveOnO++; }
-    if (!inO) { if (l) looseLive++; if (isReady(t)) looseReady++; if (isStale(t)) looseStale++; }
-  }
-  return { okrs, hidden, activeO, liveTotal, liveOnO, loose: { live: looseLive, ready: looseReady, stale: looseStale } };
-}
-
-export function okrTab(threads) {
-  const r = buildOkr(threads);
-  return {
-    okrs: r.okrs.map(({ o, sub, verified, total, live, blocked, stalled, done, last, artifacts }) => ({
-      thread: o.thread, title: o.title, verified, total, live, blocked, stalled, done, last, artifacts,
-      children: sub.filter((s) => !s.t.retired).map(({ t, depth }) => ({ thread: t.thread, title: t.title, status: t.status, mark: markOf(t.status), terminal: t.terminal ?? null, depth })),
-    })),
-    liveOnO: r.liveOnO, liveTotal: r.liveTotal, loose: r.loose,
-  };
-}
-export const okrSummary = (v) => `On O ${v.liveOnO}/${v.liveTotal} live · Loose ${v.loose.live} live / ${v.loose.ready} ready`;
-export const looseLine = (v) => `Loose: ${v.loose.live} live · ${v.loose.ready} ready · ${v.loose.stale} stale`;
-export const okrState = (o) => (o.stalled ? "Stalled" : o.done ? "All KRs ✓ · wrap up" : "Active");
-export const okrEmpty = (s) => (s === "project" ? "No active O in this project · switch to All, or start one with loomr post --okr" : "No active O · start one with loomr post --okr");
 export const streamOf = (threads) => threads.filter((t) => !t.retired).sort((a, b) => (a.updated < b.updated ? 1 : a.updated > b.updated ? -1 : 0)).slice(0, STREAM_LIMIT);
 
 const parsed = (r) => { if (r.code !== 0) throw new Error(firstLine(r.stderr || r.stdout) || "feed exit " + r.code); return JSON.parse(r.stdout); };
@@ -379,12 +311,10 @@ export function streamCards(threads, events, query = "") {
   }
   return out;
 }
-export const ACTIVE_WINDOW_MS = 24 * 3600 * 1000;
-export const GROUP_ROWS = 5, RECENT_WINDOW_MS = 48 * 3600 * 1000, STALLED_WINDOW_MS = 24 * 3600 * 1000;
+export const GROUP_ROWS = 5, FRESH_WINDOW_MS = 48 * 3600 * 1000;
 export const SNOOZE_1D_MS = 24 * 3600 * 1000, SNOOZE_3D_MS = 3 * 24 * 3600 * 1000;
 export const QUOTE_SHARED_KEY = "loomr.composer.quote";
 export const snoozeFile = (h) => `${stateDir(h)}/snooze.json`;
-export const isVerified = (t) => String(t?.status ?? "").startsWith("VERIFIED");
 
 export function parseSnooze(raw) {
   let obj = raw;
@@ -458,55 +388,32 @@ function artifactsOf(t, list) {
   return all.length ? pinArtifacts(all, 3) : [];
 }
 
+// The Threads tab: Inbox (blocked, unless snoozed) and Snoozed, then one group per state. Live keeps the feed's newest-first
+// order; Unverified and Verified go by their latest activity (a verify counts), newest first.
 export function deliverableGroups(threads, events, { now = Date.now(), snoozed = {}, query = "" } = {}) {
-  const needsYou = [], inProgress = [], recent = [], stalled = [], snoozedList = [], archived = [], queued = [];
-  const cards = streamCards(threads, events, query);
-  for (const c of cards) {
-    const t = c.thread, status = String(t.status ?? "");
-    if (/^(WITHDRAWN|SUPERSEDED)/.test(status)) continue;
-    const list = eventsFor(events, t.thread);
-    const artifacts = artifactsOf(t, list);
-    const intentEv = list.find((e) => e.kind === "intent") ?? null;
-    const goalText = plain(intentEv?.body) || plain(t.title) || t.thread;
-    const progressText = c.latest && c.latest.id !== intentEv?.id ? eventBodyText(c.latest) : "";
-    const updMs = parseMs(t.updated), latestMs = parseMs(c.latest?.ts);
-    const verifyMs = isVerified(t) && status !== "VERIFIED:children" && t.verify?.exit === 0 ? parseMs(t.verify.ts) : 0;
-    const actMs = Math.max(updMs, latestMs, verifyMs);
-    const artifactMs = artifacts.reduce((m, a) => Math.max(m, parseMs(a.ts) || updMs), 0);
+  const out = { needsYou: [], snoozed: [], live: [], unverified: [], verified: [] };
+  for (const c of streamCards(threads, events, query)) {
+    const t = c.thread, list = eventsFor(events, t.thread);
+    const verifyMs = isVerified(t) && t.verify?.exit === 0 ? parseMs(t.verify.ts) : 0;
+    const actMs = Math.max(parseMs(t.updated), parseMs(c.latest?.ts), verifyMs);
     const snoozedUntil = snoozeUntilOf(snoozed, t.thread);
-    const base = { ...c, artifacts, goalText, progressText, actMs, artifactMs, snoozedUntil: null, group: "" };
-
-    if (isPending(t)) {
-      if (snoozedUntil > now) { base.group = "snoozed"; base.snoozedUntil = snoozedUntil; snoozedList.push(base); }
-      else { base.group = "needsYou"; needsYou.push(base); }
-    } else if (isLive(t) && !isIdleDelivered(t)) {
-      base.group = "inProgress"; inProgress.push(base);
-    } else if (isIdleDelivered(t) && now - parseMs(t.delivered_at) <= RECENT_WINDOW_MS) {
-      base.group = "recent"; recent.push(base);
-    } else if (isVerified(t)) {
-      if (actMs > 0 && now - actMs <= RECENT_WINDOW_MS) { base.group = "recent"; recent.push(base); }
-      else { base.group = "archived"; archived.push(base); }
-    } else if (artifacts.length > 0 && artifactMs > 0 && now - artifactMs <= RECENT_WINDOW_MS) {
-      base.group = "recent"; recent.push(base);
-    } else if (actMs === 0 || now - actMs > STALLED_WINDOW_MS) {
-      base.group = "stalled"; stalled.push(base);
-    } else {
-      base.group = "queued"; queued.push(base);
-    }
+    const base = { ...c, artifacts: artifactsOf(t, list), actMs, snoozedUntil: null, group: "" };
+    if (isPending(t) && snoozedUntil > now) { base.snoozedUntil = snoozedUntil; base.group = "snoozed"; }
+    else base.group = isPending(t) ? "needsYou" : threadState(t);
+    out[base.group].push(base);
   }
-  recent.sort((a, b) => Math.max(b.actMs, b.artifactMs) - Math.max(a.actMs, a.artifactMs) || (a.thread.updated < b.thread.updated ? 1 : a.thread.updated > b.thread.updated ? -1 : 0));
-  snoozedList.sort((a, b) => a.snoozedUntil - b.snoozedUntil || (a.thread.updated < b.thread.updated ? 1 : a.thread.updated > b.thread.updated ? -1 : 0));
-  const total = needsYou.length + inProgress.length + recent.length + stalled.length + snoozedList.length + archived.length + queued.length;
-  return { needsYou, inProgress, recent, stalled, snoozed: snoozedList, archived, queued, total, query: String(query ?? "").trim() };
+  const newest = (a, b) => b.actMs - a.actMs || (a.thread.updated < b.thread.updated ? 1 : a.thread.updated > b.thread.updated ? -1 : 0);
+  out.unverified.sort(newest); out.verified.sort(newest);
+  out.snoozed.sort((a, b) => a.snoozedUntil - b.snoozedUntil || (a.thread.updated < b.thread.updated ? 1 : a.thread.updated > b.thread.updated ? -1 : 0));
+  const total = Object.values(out).reduce((n, l) => n + l.length, 0);
+  return { ...out, total, query: String(query ?? "").trim() };
 }
-
-export function splitActiveCards(cards, now = Date.now(), windowMs = ACTIVE_WINDOW_MS) {
-  const active = [], dormant = [];
-  for (const c of cards) {
-    const t = c.thread, s = String(t.status ?? "");
-    (s.startsWith("LIVE") || s.startsWith("BLOCKED") || now - Date.parse(c.latestTs || c.latest?.ts || t.updated || "") <= windowMs ? active : dormant).push(c);
-  }
-  return { active, dormant };
+// How many Unverified rows show before the "+N older" row: every one active in the last 48h, and at least GROUP_ROWS.
+// Items come newest first, so the fresh ones are a prefix.
+export function freshCount(items, now = Date.now()) {
+  let n = 0;
+  while (n < items.length && now - items[n].actMs <= FRESH_WINDOW_MS) n++;
+  return Math.min(items.length, Math.max(GROUP_ROWS, n));
 }
 export const replySteps = (t, text) => [...(t.terminal && /^(LIVE|BLOCKED)/.test(t.status) ? [["send", "--raw", t.terminal, text]] : []), ["reply", t.thread, "--kind", "reply", "--role", "human", text]];
 export async function deliverReply(feed, thread, text) {

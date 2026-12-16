@@ -59,10 +59,11 @@ export function orchestrators(agents = [], terms = [], guarded = new Set()) {
 export const pureFor = (isOrchestrator, mode = true) => Boolean(isOrchestrator) && mode !== false;
 
 // The marker files of <feed dir>/orchestrators, one "<file name>\t<json>" a line (the file name may be missing): `ids`, the
-// guarded terminals, and `names`, terminal → the custom name a person gave its Lead. A name-only marker ({guard: false, name},
-// cli/guard.js) has no `terminal`, its file name is the terminal; it names and never guards.
+// guarded terminals, `names`, terminal → the custom name a person gave its Lead, and `cwds`, terminal → the folder its Lead was
+// started in. A name-only marker ({guard: false, name}, cli/guard.js) has no `terminal`, its file name is the terminal; it
+// names and never guards.
 export function readMarkers(text) {
-  const ids = new Set(), names = {};
+  const ids = new Set(), names = {}, cwds = {};
   for (const line of String(text ?? "").split("\n")) {
     const at = line.indexOf("\t"), key = at > 0 && line[0] !== "{" ? line.slice(0, at) : "";
     let m;
@@ -71,8 +72,9 @@ export function readMarkers(text) {
     const own = typeof m.terminal === "string" && m.terminal ? bare(m.terminal) : "";
     if (own && m.guard !== false) ids.add(own);
     if (typeof m.name === "string" && m.name && (own || key)) names[own || bare(key)] = m.name;
+    if (typeof m.cwd === "string" && m.cwd && own) cwds[own] = m.cwd;
   }
-  return { ids, names };
+  return { ids, names, cwds };
 }
 export const guardedTerminals = (text) => readMarkers(text).ids;
 
@@ -100,10 +102,13 @@ export function engineOf(a, k) {
 
 // The name Herdr has for a terminal, unless it is only its address ("t237").
 const termName = (k) => (k?.name && (bare(k.name) === bare(k.address) || /^(hc:)?t\d+$/i.test(k.name)) ? null : k?.name);
-export function agentTitle(a, k, { orchestrator = false, space = null } = {}) {
+// The folder an agent works in: a Lead's marker `cwd`, else its running program's. hc's own `cwd` comes last: it is where the
+// terminal was opened, and a later `cd` never changes it.
+const workDir = (k, orchestrator, cwd) => (orchestrator && cwd) || k?.foreground?.cwd || k?.cwd;
+export function agentTitle(a, k, { orchestrator = false, space = null, cwd = null } = {}) {
   const prog = [a?.program?.name, a?.app, k?.agent];
   return [termName(k), a?.pane_name, a?.tab_name].map((x) => realName(x, prog)).find(Boolean)
-    ?? realName(String(k?.cwd ?? "").split("/").filter(Boolean).pop(), [...prog, space ?? a?.space_name])
+    ?? realName(String(workDir(k, orchestrator, cwd) ?? "").split("/").filter(Boolean).pop(), [...prog, space ?? a?.space_name])
     ?? (orchestrator ? LEAD : a?.program?.name ?? a?.app ?? "Agent");
 }
 
@@ -250,6 +255,12 @@ export function foldTree(rows, collapsed = new Set()) {
   });
   return out;
 }
+// One status for many rows: "working" while anything works, else "blocked" while anything waits, else "done" when every
+// status is done, else null (an idle one among them, or none at all). A row with no status (a shell) has no say.
+export function foldStatus(statuses) {
+  const all = statuses.filter(Boolean);
+  return ["working", "blocked"].find((s) => all.includes(s)) ?? (all.length && all.every((s) => s === "done") ? "done" : null);
+}
 // The icon of every sidebar fold, a workspace's or a row's: one outline chevron, down while open, right while folded.
 export const foldIcon = (open) => (open ? "chevron-down" : "chevron-right");
 
@@ -267,6 +278,10 @@ export const receiptStuck = (r) => r?.state === "failed" || r?.state === "unsubm
 // Text in the agent's own box stops this one: sending it again as it is would fail again until that box is empty.
 export const BOX_FULL = "box_not_empty";
 export const boxFull = (r) => r?.state === "unsubmitted" || (r?.state === "failed" && r.code === BOX_FULL);
+// The agent waits for an answer in its terminal (a question or a permission): hc takes no text until that is answered, so
+// a send can only be refused, and the helper says no more than that the text was not taken.
+export const AGENT_ASKS = "agent_asks";
+export const agentAsks = (r) => r?.state === "failed" && r?.code === AGENT_ASKS;
 // The user rows of a feed (not notes from other agents).
 const ownUserRows = (rows) => (rows ?? []).filter((r) => r && r.k === "user" && r.from == null);
 // The ids of the user rows now, for a receipt's `seen`.

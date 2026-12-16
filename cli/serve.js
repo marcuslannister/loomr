@@ -1,11 +1,11 @@
 import { basename, dirname } from "node:path";
-import { statSync } from "node:fs";
-import { readEvents, feedStamp, foldThreads, withStatus, sortThreads, okrView, liveCandidates, liveTerminals, fullBody, relTime, run, DEFAULT_FILE } from "./feed.js";
-import { makeRuntime, spawnExec } from "./runtime.js";
-import { flushNotifyQueue, writeServePid, clearServePid } from "./notify-queue.js";
+import { realpathSync, statSync, watch } from "node:fs";
+import { readEvents, feedStamp, foldThreads, withStatus, sortThreads, liveCandidates, liveTerminals, fullBody, relTime, run, DEFAULT_FILE } from "./feed.js";
+import { makeRuntime, runtimeOf, spawnExec } from "./runtime.js";
+import { flushNotifyQueue, recordRawSend, writeServePid, clearServePid } from "./notify-queue.js";
 import { chatHub, REPO_RE } from "./chat.js";
 import { guardedTerminals } from "./guard.js";
-import { listLiveOrchestrators, readOrchFeed, sendToOrch, renameOrch, modfeedBin, ORCH_TERMINAL_RE, FEED_LIMIT, PicRegistry, attachPics, helperCommands, readPicture, saveUpload, pasteFile, typeOfPath, IMAGE_TYPES, UPLOAD_MAX } from "./orch-bridge.js";
+import { listLiveOrchestrators, readOrchFeed, sendToOrch, sendCode, renameOrch, readOrchCard, answerOrch, approveOrch, modfeedBin, ORCH_TERMINAL_RE, FEED_LIMIT, PicRegistry, attachPics, helperCommands, readPicture, saveUpload, pasteFile, typeOfPath, IMAGE_TYPES, UPLOAD_MAX } from "./orch-bridge.js";
 import { firstLine } from "../mods/spec01-panel/panel.js";
 import PAGE from "../web/dist/index.html" with { type: "text" };
 
@@ -35,7 +35,7 @@ function mapTerminals(list, current) {
 }
 export const terminalsOf = async (current, exec = spawnExec) => mapTerminals((await queryHc(exec)).list, current);
 
-export async function state(file, { repo = null, env = process.env, exec = spawnExec, now = Date.now(), hcData = null } = {}) {
+export async function state(file, { repo = null, env = process.env, exec = spawnExec, hcData = null } = {}) {
   const [events, hc] = await Promise.all([readEvents(file), hcData ? Promise.resolve(hcData) : queryHc(exec)]);
   const snapshots = foldThreads(events);
   const live = env.FEED_LIVE !== undefined
@@ -48,19 +48,18 @@ export async function state(file, { repo = null, env = process.env, exec = spawn
     known.add(t.repo);
     if (t.retired) continue;
     current.push(t); if (!repo || t.repo === repo) inRepo.push(t);
-    const s = stats.get(t.repo) ?? stats.set(t.repo, { blocked: 0, goal: false, latest: "" }).get(t.repo);
+    const s = stats.get(t.repo) ?? stats.set(t.repo, { blocked: 0, latest: "" }).get(t.repo);
     if (t.status.startsWith("BLOCKED")) s.blocked++;
-    if (t.goal) s.goal = true;
     if ((t.updated ?? "") > s.latest) s.latest = t.updated ?? "";
   }
   const threads = sortThreads(inRepo), ids = new Set(threads.map((t) => t.thread)), byThread = {};
   for (const e of events) if (ids.has(e.thread)) (byThread[e.thread] ??= []).push(e);
   const repos = [...stats.keys()].sort().map((r) => ({ repo: r, blocked: stats.get(r).blocked }));
   let chat_repo = null, best = "";
-  for (const { repo: r } of repos) { const s = stats.get(r), h = (s.goal ? "1" : "0") + s.latest; if (h > best) { best = h; chat_repo = r; } }
+  for (const { repo: r } of repos) { const { latest } = stats.get(r); if (latest > best) { best = latest; chat_repo = r; } }
   const terminals = mapTerminals(hc.list, current);
   for (const t of terminals) known.add(t.repo);
-  return { repo, threads, events: byThread, okr: okrView(snapshots, { repo, now }), repos, chat_repo, terminals, known };
+  return { repo, threads, events: byThread, repos, chat_repo, terminals, known };
 }
 
 // Idle nudge: a top-level unfinished thread whose whole subtree has nothing LIVE or BLOCKED and no event for minIdleMs
@@ -156,11 +155,87 @@ const sse = (chat, repo) => {
   }), { headers: { "content-type": "text/event-stream", "cache-control": "no-store" } });
 };
 
-export function handler({ env = process.env, exec, chat, modfeedTimeoutMs } = {}) {
+// GET /api/state/stream: SSE that says when /api/state has something new, as `data: {"etag"}` (null: the read failed), once on
+// connect and then only when the etag changed. The page answers with a conditional GET, so the state has one reader and one
+// contract, and a burst of writes costs a slow phone one body, not one per write. A check runs on a change of the feed file
+// (its directory is watched, so a rename over it is seen too), on poke(), and every STATE_TICK_MS for what no file tells: a
+// terminal's status, a lost fs event. Nothing is watched and no timer runs while nobody listens.
+export const STATE_TICK_MS = 3000, STATE_BEAT_MS = 15_000;
+const STATE_DEBOUNCE_MS = 20;
+function stateHub({ file, etagOf, onFeed, tickMs }) {
+  const enc = new TextEncoder(), clients = new Set();
+  let watcher = null, timers = [], soon = null, running = false, again = false, closed = false;
+  const send = (c, text) => { try { c.out.enqueue(enc.encode(text)); } catch { leave(c); } };
+  const check = async () => {
+    if (running) { again = true; return; }
+    running = true;
+    do {
+      again = false;
+      const etag = await etagOf().catch(() => null);
+      for (const c of [...clients]) if (c.etag !== etag) { c.etag = etag; send(c, "data: " + JSON.stringify({ etag }) + "\n\n"); }
+    } while (again && clients.size);
+    running = false;
+  };
+  const poke = () => { if (clients.size) { onFeed(); check(); } };
+  const unwatch = () => { watcher?.close(); watcher = null; };
+  const watchFeed = () => {
+    if (watcher) return;
+    try {
+      let at = file; try { at = realpathSync(file); } catch {}
+      watcher = watch(dirname(at), (_, name) => { if (!name || name === basename(at)) soon ??= setTimeout(() => { soon = null; poke(); }, STATE_DEBOUNCE_MS); });
+      watcher.on("error", unwatch);
+    } catch { watcher = null; } // no such directory yet: the next tick tries again
+  };
+  const stop = () => { unwatch(); for (const t of timers) clearInterval(t); timers = []; clearTimeout(soon); soon = null; };
+  const leave = (c) => { if (clients.delete(c) && !clients.size) stop(); };
+  const join = (c) => {
+    clients.add(c);
+    send(c, "retry: 1000\n\n");
+    if (!timers.length) timers = [setInterval(() => { watchFeed(); check(); }, tickMs), setInterval(() => { for (const x of [...clients]) send(x, ": beat\n\n"); }, STATE_BEAT_MS)];
+    watchFeed();
+    check();
+  };
+  return {
+    poke,
+    response: () => {
+      if (closed) return bad(503, "server is closing");
+      const c = { out: null, etag: undefined };
+      return new Response(new ReadableStream({ start(out) { c.out = out; join(c); }, cancel() { leave(c); } }),
+        { headers: { "content-type": "text/event-stream", "cache-control": "no-store, no-transform", "x-accel-buffering": "no" } });
+    },
+    close: () => { closed = true; for (const c of [...clients]) { leave(c); try { c.out.close(); } catch {} } },
+  };
+}
+
+export function handler({ env = process.env, exec, chat, modfeedTimeoutMs, stateTickMs = STATE_TICK_MS } = {}) {
   const file = env.FEED_FILE || DEFAULT_FILE, runExec = exec ?? spawnExec, respCache = new Map();
   chat ??= defaultChat(file, env, exec);
   let hcBox = null, hcFlight = null;
   const getHc = () => (hcBox && Date.now() - hcBox.at < HC_TTL_MS ? Promise.resolve(hcBox.data) : (hcFlight ??= queryHc(runExec).then((data) => { hcBox = { at: Date.now(), data }; hcFlight = null; return data; })));
+  // What /api/state answers for a repo (null: all), cached until the feed, the terminals or the minute change; null: unknown repo.
+  const stateOf = async (repo) => {
+    const hcData = await getHc(), nowMs = Date.now();
+    const sig = `${feedStamp(file)}|${hcData.sig}|${env.FEED_LIVE ?? ""}|${Math.floor(nowMs / 60000)}`;
+    let hit = respCache.get(repo ?? "");
+    if (!hit || hit.sig !== sig || (hit.hasRex && nowMs - hit.at >= HC_TTL_MS)) {
+      const { known, ...view } = await state(file, { repo, env, exec: runExec, hcData });
+      if (repo && !known.has(repo)) return null;
+      const text = JSON.stringify(view);
+      hit = { sig, at: nowMs, hasRex: view.threads.some((t) => t.runtime === "rex"), etag: '"' + Bun.hash(text).toString(36) + '"', prefix: text.slice(0, -1) };
+      if (respCache.size >= 32) respCache.clear();
+      respCache.set(repo ?? "", hit);
+    }
+    return hit;
+  };
+  // A feed write often comes with a new terminal (dispatch --launch), so the cached hc list goes with it.
+  // A person's raw text into a terminal, as `loomr send --raw` does it (the runtime's send, then the receipt notify-queue reads
+  // so it does not relay the same answer again), but with the runtime's outcome whole: { ok, note, kind? }.
+  const sendRaw = async (id, text, runtime = runtimeOf(id)) => {
+    const r = await makeRuntime(runtime, { env, exec: runExec }).send(id, text);
+    if (r.ok) recordRawSend(file, id, text);
+    return r;
+  };
+  const states = stateHub({ file, etagOf: async () => (await stateOf(null)).etag, onFeed: () => { hcBox = null; }, tickMs: stateTickMs });
   // /api/orch/feed: one modfeed run per terminal+limit per ORCH_FEED_TTL_MS, concurrent polls share it; ETag over the body.
   // Single-flight goes down to the process too: a modfeed that outlived readOrchFeed's timeout keeps running, so the next
   // 2s poll joins that same process (any limit) instead of stacking another flockbook-modfeed beside it.
@@ -199,6 +274,7 @@ export function handler({ env = process.env, exec, chat, modfeedTimeoutMs } = {}
     picFiles.set(key, { flight });
     return flight;
   };
+  const dropFeed = (terminal) => { for (const k of orchFeeds.keys()) if (k.startsWith(terminal + "|")) orchFeeds.delete(k); };
   const orchFeed = (terminal, limit) => {
     const key = terminal + "|" + limit, hit = orchFeeds.get(key);
     if (hit && (hit.flight || Date.now() - hit.at < ORCH_FEED_TTL_MS)) return hit.flight ?? Promise.resolve(hit);
@@ -213,26 +289,18 @@ export function handler({ env = process.env, exec, chat, modfeedTimeoutMs } = {}
     return flight;
   };
 
-  return async (req) => {
+  const answer = async (req) => {
     const url = new URL(req.url), path = url.pathname;
     if (!hostOk(req.headers.get("host"))) return bad(403, "host not allowed");
     try {
       if (req.method === "GET" && path === "/") return new Response(PAGE, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
       if (req.method === "GET" && path === "/api/state") {
-        const repo = url.searchParams.get("repo") || null, hcData = await getHc(), nowMs = Date.now();
-        const sig = `${feedStamp(file)}|${hcData.sig}|${env.FEED_LIVE ?? ""}|${Math.floor(nowMs / 60000)}`;
-        let hit = respCache.get(repo ?? "");
-        if (!hit || hit.sig !== sig || (hit.hasRex && nowMs - hit.at >= HC_TTL_MS)) {
-          const { known, ...view } = await state(file, { repo, env, exec: runExec, now: nowMs, hcData });
-          if (repo && !known.has(repo)) return bad(404, "unknown repo: " + repo);
-          const text = JSON.stringify(view);
-          hit = { sig, at: nowMs, hasRex: view.threads.some((t) => t.runtime === "rex"), etag: '"' + Bun.hash(text).toString(36) + '"', prefix: text.slice(0, -1) };
-          if (respCache.size >= 32) respCache.clear();
-          respCache.set(repo ?? "", hit);
-        }
+        const repo = url.searchParams.get("repo") || null, hit = await stateOf(repo);
+        if (!hit) return bad(404, "unknown repo: " + repo);
         if (req.headers.get("if-none-match") === hit.etag) return new Response(null, { status: 304, headers: { etag: hit.etag } });
         return new Response(`${hit.prefix},"now":${JSON.stringify(new Date().toISOString())}}`, { headers: { "content-type": "application/json", "cache-control": "no-store", etag: hit.etag } });
       }
+      if (req.method === "GET" && path === "/api/state/stream") return states.response();
       if (req.method === "GET" && path === "/api/body") {
         const id = url.searchParams.get("id");
         if (!id) return bad(400, "body needs ?id=<event_id>");
@@ -250,8 +318,8 @@ export function handler({ env = process.env, exec, chat, modfeedTimeoutMs } = {}
         const id = str(input, "id"), text = str(input, "text", true);
         if (!TERMINAL_RE.test(id)) return bad(400, "terminal id must match " + TERMINAL_RE.source);
         if (!text) return bad(400, "send needs JSON {id, text} with a non-empty text");
-        try { await run(["send", "--raw", id, "-"], { env, exec, stdin: () => text }); } catch (e) { return bad(502, String(e?.message ?? e)); }
-        return json({ ok: true, id });
+        const r = await sendRaw(id, text);
+        return r.ok ? json({ ok: true, id }) : json({ ok: false, id, ...(r.kind ? { kind: r.kind } : {}), error: r.note }, sendCode(r.kind));
       }
       if (req.method === "GET" && path === "/api/orch/list") {
         const repo = url.searchParams.get("repo") || null, hc = await getHc();
@@ -267,9 +335,34 @@ export function handler({ env = process.env, exec, chat, modfeedTimeoutMs } = {}
       if (path === "/api/orch/send") {
         const { input, error } = await jsonPost(req); if (error) return error;
         const r = await sendToOrch({ terminal: input?.terminal, text: input?.text, files: input?.files, env, exec: runExec, terminals: (await getHc()).list });
-        if (!r.ok) return json({ ok: false, terminal: r.terminal, error: r.error }, r.code ?? 502);
-        for (const k of orchFeeds.keys()) if (k.startsWith(r.terminal + "|")) orchFeeds.delete(k);
+        if (!r.ok) return json({ ok: false, terminal: r.terminal, ...(r.kind ? { kind: r.kind } : {}), error: r.error }, r.code ?? 502);
+        dropFeed(r.terminal);
         return json({ ok: true, terminal: r.terminal });
+      }
+      // What the lead waits for (an approval or a question; card null for none). GET reads it, no keys go out; POST
+      // {terminal, all?, answers?, question?} is `card --all` (walks the picker's tabs: keys go out) or a re-check of
+      // `blocked` against a draft. Then POST /api/orch/answer {terminal, request, answers} and /api/orch/approve
+      // {terminal, request, allow}: { ok, sent, result, message } — sent false says why nothing (or not all) went out.
+      if (path === "/api/orch/card" || path === "/api/orch/answer" || path === "/api/orch/approve") {
+        const card = path === "/api/orch/card", headers = { "cache-control": "no-store" };
+        let input = {};
+        if (card && req.method === "GET") {
+          input = { terminal: url.searchParams.get("terminal") ?? "" };
+          if (!ORCH_TERMINAL_RE.test(input.terminal)) return bad(400, "terminal must match " + ORCH_TERMINAL_RE.source);
+        } else {
+          const got = await jsonPost(req); if (got.error) return got.error;
+          if (!got.input || typeof got.input !== "object" || Array.isArray(got.input)) return bad(400, "needs a JSON object body");
+          input = got.input;
+        }
+        const common = { terminal: input.terminal, env, exec: card && req.method === "GET" ? feedExec : runExec, terminals: (await getHc()).list, timeoutMs: modfeedTimeoutMs };
+        const r = card ? await readOrchCard({ ...common, all: input.all ?? false, answers: input.answers ?? null, question: input.question ?? null })
+          : path === "/api/orch/answer" ? await answerOrch({ ...common, request: input.request, answers: input.answers })
+          : await approveOrch({ ...common, request: input.request, allow: input.allow });
+        if (!r.ok) return json({ ok: false, terminal: r.terminal, error: r.error }, r.code ?? 502, headers);
+        // Keys may have gone out (an answer, or `card --all`): the next feed poll reads the log again.
+        if (!card || input.all === true) dropFeed(r.terminal);
+        const { code, ...out } = r;
+        return json(out, 200, headers);
       }
       if (path === "/api/orch/rename") {
         const { input, error } = await jsonPost(req); if (error) return error;
@@ -331,22 +424,29 @@ export function handler({ env = process.env, exec, chat, modfeedTimeoutMs } = {}
         const snapshots = foldThreads(await readEvents(file)), t = snapshots.find((x) => x.thread === thread && !x.retired);
         if (!t) return bad(404, "unknown or retired thread: " + thread);
         if (t.terminal && !t.blocked_kind) withStatus([t], await liveTerminals([t], env, runExec));
-        const steps = [...(t.terminal && /^(LIVE|BLOCKED)/.test(t.status) ? [["send", "--raw", t.terminal, "-"]] : []), ["reply", t.thread, "--kind", "reply", "--role", "human", "-"]];
+        // To the live terminal first, then into the log. `sent` names the terminal the text reached (null: none), on a failed
+        // log write too: the page then must not offer a resend, which would give the agent the same message twice.
+        let sent = null;
+        if (t.terminal && /^(LIVE|BLOCKED)/.test(t.status)) {
+          const r = await sendRaw(t.terminal, text, t.runtime ?? runtimeOf(t.terminal));
+          if (!r.ok) return json({ ok: false, step: "send", ...(r.kind ? { kind: r.kind } : {}), error: r.note }, sendCode(r.kind));
+          sent = t.terminal;
+        }
         // The writer is the human in the browser, not the terminal serve was started from: a lead that runs serve still gets its copy.
         const human = { ...env, FEED_TERMINAL: "", HC_TERMINAL_ID: "", REX_BLOCK: "" };
-        for (const args of steps) {
-          try { await run(args, { env: human, exec, stdin: () => text }); }
-          catch (e) { return json({ ok: false, step: args[0], error: String(e?.message ?? e) }, args[0] === "send" ? 502 : 500); }
-        }
-        return json({ ok: true, thread, sent: steps[0][0] === "send" ? t.terminal : null });
+        try { await run(["reply", t.thread, "--kind", "reply", "--role", "human", "-"], { env: human, exec, stdin: () => text }); }
+        catch (e) { return json({ ok: false, step: "reply", sent, error: String(e?.message ?? e) }, 500); }
+        states.poke();
+        return json({ ok: true, thread, sent });
       }
       return bad(404, "not found");
     } catch (e) { return bad(500, String(e?.message ?? e)); }
   };
+  return Object.assign(answer, { close: states.close });
 }
 
 export const NOTIFY_FLUSH_MS = 2000;
-export const serve = ({ host = "127.0.0.1", port = 4200, env = process.env, exec, chat, nudgeEveryMs = NUDGE_EVERY_MS, nudge = nudgeIdle, notifyFlushMs = NOTIFY_FLUSH_MS, flush = flushNotifyQueue } = {}) => {
+export const serve = ({ host = "127.0.0.1", port = 4200, env = process.env, exec, chat, nudgeEveryMs = NUDGE_EVERY_MS, nudge = nudgeIdle, notifyFlushMs = NOTIFY_FLUSH_MS, flush = flushNotifyQueue, stateTickMs } = {}) => {
   const file = env.FEED_FILE || DEFAULT_FILE;
   chat ??= defaultChat(file, env, exec);
   const watch = () => readEvents(file).then(chat.watch, () => {}), nudgedMap = new Map();
@@ -362,8 +462,8 @@ export const serve = ({ host = "127.0.0.1", port = 4200, env = process.env, exec
     }, notifyFlushMs));
   }
   for (const t of timers) t.unref?.();
-  const server = Bun.serve({ hostname: host, port, idleTimeout: 0, fetch: handler({ env, exec, chat }) }), stop = server.stop.bind(server);
+  const handle = handler({ env, exec, chat, stateTickMs }), server = Bun.serve({ hostname: host, port, idleTimeout: 0, fetch: handle }), stop = server.stop.bind(server);
   try { writeServePid(file); } catch {}
-  server.stop = (...a) => { for (const t of timers) clearInterval(t); clearServePid(file); return stop(...a); };
+  server.stop = (...a) => { for (const t of timers) clearInterval(t); handle.close(); clearServePid(file); return stop(...a); };
   return server;
 };

@@ -3,6 +3,7 @@ import { micromark } from "micromark";
 import { gfm, gfmHtml } from "micromark-extension-gfm";
 import { ChevronDown, ChevronUp, CornerDownLeft, SquareTerminal } from "./icons.jsx";
 import { cn } from "./ui.jsx";
+import { composing } from "./orch.js";
 
 const TERM_RE = /^[a-zA-Z0-9_-]{1,32}$/;
 const displayLen = (s) => [...String(s ?? "")].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2ff ? 2 : 1), 0);
@@ -126,10 +127,13 @@ export function ReplyBox(props) {
     if (ok) { if (props.act.drafts[props.thread] === t) delete props.act.drafts[props.thread]; }
     else setText(t);
   };
+  // The Enter that picks an IME candidate must not submit the form (Safari: keyCode 229 after compositionend).
+  const enter = (ev) => { if (ev.key === "Enter" && composing(ev)) ev.preventDefault(); };
+  // Disabled only while this thread's own send is on its way: another thread's send never holds this box.
   return (
     <form class={cn("reply", props.class)} onSubmit={submit}>
-      <input name="text" value={text()} onInput={(ev) => change(ev.currentTarget.value)} placeholder={props.placeholder ?? "Custom reply · Enter to send"} enterkeyhint="send" aria-label={"Reply to " + props.thread} autofocus={props.autofocus} />
-      <button type="submit" disabled={props.act.busy || !text().trim()}><CornerDownLeft class="size-3.5" />Send</button>
+      <input name="text" value={text()} onInput={(ev) => change(ev.currentTarget.value)} onKeyDown={enter} placeholder={props.placeholder ?? "Custom reply · Enter to send"} enterkeyhint="send" aria-label={"Reply to " + props.thread} autofocus={props.autofocus} />
+      <button type="submit" disabled={props.act.sending(props.thread) || !text().trim()}><CornerDownLeft class="size-3.5" />Send</button>
     </form>
   );
 }

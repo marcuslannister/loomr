@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run } from "../cli/feed.js";
 import { isOrchestrator, guardedTerminals, markerOf, setRole } from "../cli/guard.js";
-import { listLiveOrchestrators, readOrchFeed, sendToOrch, parseModfeed, foldOrch, modfeedBin, herdrHome } from "../cli/orch-bridge.js";
+import { SEND_NOTE, makeRuntime, sendOutcome } from "../cli/runtime.js";
+import { listLiveOrchestrators, readOrchFeed, sendToOrch, sendCode, parseModfeed, foldOrch, modfeedBin, herdrHome, readOrchCard, answerOrch, approveOrch, cleanAnswers, parseHelper } from "../cli/orch-bridge.js";
 import { serve, handler, ORCH_FEED_TTL_MS } from "../cli/serve.js";
 
 const MODFEED = "/fake/flockbook-modfeed";
@@ -39,12 +40,13 @@ const ROWS = [
 const jsonl = (xs) => xs.map((x) => JSON.stringify(x)).join("\n") + "\n";
 
 // hc + modfeed mock; every call recorded. modfeed knows only t10 and t11.
-function fakeExec({ terms = TERMS, modfeed = jsonl(ROWS), sendFails = false, modfeedThrows = false } = {}) {
+// send: what hc send answers ({ code, stdout, stderr }), else success (or sendFails' plain failure).
+function fakeExec({ terms = TERMS, modfeed = jsonl(ROWS), sendFails = false, send = null, modfeedThrows = false } = {}) {
   const box = { calls: [], sends: [] };
   box.exec = async (cmd) => {
     box.calls.push(cmd);
     if (cmd[0] === "hc" && cmd[1] === "ls") return { code: 0, stdout: JSON.stringify({ terminals: terms }), stderr: "" };
-    if (cmd[0] === "hc" && cmd[1] === "send") { box.sends.push(cmd.slice(2)); return sendFails ? { code: 1, stdout: "", stderr: "hc: send failed" } : { code: 0, stdout: "", stderr: "" }; }
+    if (cmd[0] === "hc" && cmd[1] === "send") { box.sends.push(cmd.slice(2)); return send ?? (sendFails ? { code: 1, stdout: "", stderr: "hc: send failed" } : { code: 0, stdout: "", stderr: "" }); }
     if (cmd[0] === MODFEED) {
       if (modfeedThrows) throw new Error("ENOENT: no such file " + MODFEED);
       const t = cmd[cmd.indexOf("--terminal") + 1];
@@ -125,6 +127,39 @@ test("sendToOrch: rejects bad ids and empty text, requires a live hc terminal, t
   expect(await sendToOrch({ terminal: "t10", text: " 你好 $(whoami) ", exec: box.exec })).toEqual({ ok: true, terminal: "t10" });
   expect(box.sends).toEqual([["t10", "你好 $(whoami)"]]);
   expect(await sendToOrch({ terminal: "t10", text: "x", exec: fakeExec({ sendFails: true }).exec })).toMatchObject({ ok: false, code: 502, error: "hc: send failed" });
+});
+
+// hc's own answers (non-TTY JSON): a refusal is {error: {kind, message}} with a non-zero exit (9: blocked), a send is
+// {started, status, turn}.
+const HC_BLOCKED = { code: 9, stdout: JSON.stringify({ error: { kind: "blocked", message: "t10 is blocked (question): answer it first or pass --force" } }), stderr: "" };
+const HC_SENT = (started, status) => ({ code: 0, stdout: JSON.stringify({ started, status, turn: 4 }), stderr: "" });
+
+test("runtime send reads hc's JSON: error.kind and started: false become a kind and a sentence, never raw JSON", async () => {
+  expect(sendOutcome("t10", HC_BLOCKED, { codes: { 9: "blocked" } })).toEqual({ ok: false, kind: "blocked", note: SEND_NOTE.blocked("t10") });
+  expect(sendOutcome("t10", { code: 9, stdout: "", stderr: "" }, { codes: { 9: "blocked" } })).toMatchObject({ ok: false, kind: "blocked" }); // the exit code alone
+  const box = { code: 4, stdout: JSON.stringify({ error: { kind: "box_not_empty", message: "x" } }), stderr: "" };
+  expect(sendOutcome("t10", box)).toEqual({ ok: false, kind: "box_not_empty", note: SEND_NOTE.box_not_empty("t10") });
+  expect(sendOutcome("t10", { code: 3, stdout: JSON.stringify({ error: { kind: "not_found", message: 'no terminal "t10"' } }), stderr: "" })).toMatchObject({ kind: "not_found", note: SEND_NOTE.not_found("t10") });
+  // A kind with no sentence of ours: hc's own message, not its JSON.
+  expect(sendOutcome("t10", { code: 5, stdout: JSON.stringify({ error: { kind: "odd", message: "something odd" } }), stderr: "" })).toEqual({ ok: false, kind: "odd", note: "something odd" });
+  // started: false on an idle or done agent: the text may sit in its box.
+  for (const status of ["idle", "done"]) expect(sendOutcome("t10", HC_SENT(false, status))).toEqual({ ok: false, kind: "not_started", note: SEND_NOTE.not_started("t10") });
+  // Queued behind a working turn, started, or a program with no status (a shell): sent.
+  for (const [started, status] of [[false, "working"], [true, "working"], [null, null]]) expect(sendOutcome("t10", HC_SENT(started, status))).toEqual({ ok: true, note: null });
+  expect(sendOutcome("t10", { code: 0, stdout: "", stderr: "" })).toEqual({ ok: true, note: null });
+  for (const r of [HC_BLOCKED, HC_SENT(false, "idle")]) expect(JSON.stringify(sendOutcome("t10", r))).not.toContain("{\\\"");
+  // Through the hc adapter: exit 9's kind comes from its own table.
+  expect(await makeRuntime("hc", { env: {}, exec: async () => ({ code: 9, stdout: "", stderr: "blocked" }) }).send("t10", "hi")).toMatchObject({ ok: false, kind: "blocked" });
+  expect(await makeRuntime("hc", { env: {}, exec: async () => HC_SENT(false, "idle") }).send("t10", "hi")).toMatchObject({ ok: false, kind: "not_started" });
+  expect([sendCode("blocked"), sendCode("box_not_empty"), sendCode("not_started"), sendCode("not_found"), sendCode(undefined), sendCode("odd")]).toEqual([409, 409, 409, 404, 502, 502]);
+});
+
+test("sendToOrch: a blocked lead (hc exit 9) or an unstarted send comes back as its kind with a sentence, no JSON", async () => {
+  const blocked = await sendToOrch({ terminal: "t10", text: "hi", exec: fakeExec({ send: HC_BLOCKED }).exec });
+  expect(blocked).toEqual({ ok: false, code: 409, terminal: "t10", kind: "blocked", error: SEND_NOTE.blocked("t10") });
+  expect(blocked.error).not.toContain("{");
+  expect(await sendToOrch({ terminal: "t10", text: "hi", exec: fakeExec({ send: HC_SENT(false, "idle") }).exec })).toEqual({ ok: false, code: 409, terminal: "t10", kind: "not_started", error: SEND_NOTE.not_started("t10") });
+  expect(await sendToOrch({ terminal: "t11", text: "hi", exec: fakeExec({ send: HC_SENT(false, "working") }).exec })).toEqual({ ok: true, terminal: "t11" });
 });
 
 const servers = [];
@@ -240,4 +275,144 @@ test("serve: modfeed is single-flight per process — overlapping polls (any lim
   finish();
   expect((await next).ok).toBe(true);
   expect(spawns).toBe(2); // once it exited, the next poll starts a fresh one
+});
+
+// ── Cards: card / answer / approve ──────────────────────────────────────────────────────────────────────────────────
+const QCARD = { type: "card", kind: "question", request: "toolu_q", unread: 0, question: { toolUseId: "toolu_q", agent: "claude", state: "pending", delivery: "picker", questions: [
+  { id: "a", header: "Color", text: "Pick a color?", multi: false, options: [{ label: "Red", recommended: true }, { label: "Blue" }] }] } };
+const ACARD = { type: "card", kind: "approval", request: "toolu_1", title: "Bash command", command: "rm -rf build", tool: "Bash" };
+// fakeExec plus the helper's card commands: `card` answers box.card (null: nothing waits), answer/approve answer box.done.
+function cardExec(opts = {}) {
+  const box = fakeExec(opts), feed = box.exec;
+  Object.assign(box, { card: QCARD, done: { type: "done", result: "sent" }, acts: [], cards: [] });
+  box.exec = async (cmd) => {
+    if (cmd[0] !== MODFEED || !["card", "answer", "approve"].includes(cmd[1])) return feed(cmd);
+    box.calls.push(cmd);
+    const head = { type: "header", cmd: cmd[1], protocol: 1 }, end = { type: "end", ok: true };
+    if (box.helperError) return { code: 1, stdout: jsonl([head, { type: "error", code: "no-terminal", message: box.helperError }, { type: "end", ok: false }]), stderr: "" };
+    if (box.silent) return { code: 2, stdout: "", stderr: "boom\nmore" };
+    if (cmd[1] === "card") { box.cards.push(cmd); return { code: 0, stdout: jsonl([head, box.card ?? { type: "card" }, end]), stderr: "" }; }
+    box.acts.push(cmd);
+    return { code: 0, stdout: jsonl([head, box.done, end]), stderr: "" };
+  };
+  return box;
+}
+
+test("cleanAnswers: one { picks, other? } per question, picks sorted and unique; drafts may hold an empty one", () => {
+  expect(cleanAnswers([{ picks: [2, 0, 2] }, { picks: [], other: "  XL " }])).toEqual([{ picks: [0, 2] }, { picks: [], other: "XL" }]);
+  expect(cleanAnswers([{ picks: [] }, { picks: [1] }], { draft: true })).toEqual([{ picks: [] }, { picks: [1] }]);
+  for (const bad of [null, [], {}, "x", [{ picks: [] }], [{ picks: [-1] }], [{ picks: [1.5] }], [{ picks: "0" }], [{ picks: [0], other: 7 }], [null], [[0]], [{ picks: [0], other: "x".repeat(4001) }], Array(17).fill({ picks: [0] })]) {
+    expect(() => cleanAnswers(bad)).toThrow();
+  }
+});
+
+test("parseHelper: header and end make an answer; an error line or a run without them is an error", () => {
+  const ok = parseHelper({ code: 0, stdout: jsonl([{ type: "header" }, ACARD, { type: "end", ok: true }]) });
+  expect([ok.error, ok.lines]).toEqual([null, [ACARD]]);
+  expect(parseHelper({ code: 1, stdout: jsonl([{ type: "header" }, { type: "error", message: "nope" }, { type: "end" }]) }).error).toBe("nope");
+  expect(parseHelper({ code: 2, stdout: "", stderr: "boom\nmore" }).error).toBe("flockbook-modfeed did not answer: boom");
+  expect(parseHelper(null).error).toBe("flockbook-modfeed did not answer: exit ?");
+});
+
+test("readOrchCard / answerOrch / approveOrch: the helper's card, answer and approve for a live terminal; bad input 400, not live 404, helper failure 502", async () => {
+  const box = cardExec(), env = { HOME: "/h", FLOCKBOOK_MODFEED: MODFEED }, home = "/h/.config/herdr-app";
+  expect(await readOrchCard({ terminal: "t10", env, exec: box.exec })).toEqual({ ok: true, terminal: "t10", card: (({ type, ...c }) => c)(QCARD) });
+  expect(box.cards.at(-1)).toEqual([MODFEED, "card", "--terminal", "t10", "--home", home]);
+  await readOrchCard({ terminal: "t10", all: true, answers: [{ picks: [1] }], question: QCARD.question, env, exec: box.exec });
+  expect(box.cards.at(-1)).toEqual([MODFEED, "card", "--terminal", "t10", "--all", "--answers", '[{"picks":[1]}]', "--question", JSON.stringify(QCARD.question), "--home", home]);
+  box.card = null;
+  expect(await readOrchCard({ terminal: "t10", env, exec: box.exec })).toEqual({ ok: true, terminal: "t10", card: null });
+
+  expect(await answerOrch({ terminal: "t10", request: "toolu_q", answers: [{ picks: [0], other: " red-ish " }], env, exec: box.exec })).toEqual({ ok: true, terminal: "t10", sent: true, result: "sent", message: null });
+  expect(box.acts.at(-1)).toEqual([MODFEED, "answer", "--terminal", "t10", "--request", "toolu_q", "--answers", '[{"picks":[0],"other":"red-ish"}]', "--home", home]);
+  box.done = { type: "done", result: "changed", message: "Another agent is in this pane now. Nothing was sent." };
+  expect(await approveOrch({ terminal: "t10", request: "toolu_1", allow: false, env, exec: box.exec })).toEqual({ ok: true, terminal: "t10", sent: false, result: "changed", message: "Another agent is in this pane now. Nothing was sent." });
+  expect(box.acts.at(-1)).toEqual([MODFEED, "approve", "--terminal", "t10", "--request", "toolu_1", "--deny", "--home", home]);
+  box.done = { type: "done", result: "blocked" };
+  expect(await approveOrch({ terminal: "t10", request: "toolu_1", allow: true, env, exec: box.exec })).toMatchObject({ ok: true, sent: false, result: "blocked", message: null });
+  expect(box.acts.at(-1)).toContain("--allow");
+
+  const n = box.acts.length + box.cards.length;
+  for (const r of [
+    await readOrchCard({ terminal: "t1; id", env, exec: box.exec }), await readOrchCard({ terminal: "t10", all: "yes", env, exec: box.exec }),
+    await readOrchCard({ terminal: "t10", answers: "x", env, exec: box.exec }), await readOrchCard({ terminal: "t10", question: [1], env, exec: box.exec }),
+    await answerOrch({ terminal: "t10", request: "--all", answers: [{ picks: [0] }], env, exec: box.exec }), await answerOrch({ terminal: "t10", request: "toolu_q", answers: [{ picks: [] }], env, exec: box.exec }),
+    await answerOrch({ terminal: "$(id)", request: "toolu_q", answers: [{ picks: [0] }], env, exec: box.exec }), await approveOrch({ terminal: "t10", request: "toolu_1", allow: "true", env, exec: box.exec }),
+    await approveOrch({ terminal: "t10", request: "", allow: true, env, exec: box.exec }),
+  ]) expect(r).toMatchObject({ ok: false, code: 400 });
+  for (const r of [await readOrchCard({ terminal: "t77", env, exec: box.exec }), await answerOrch({ terminal: "t15", request: "toolu_q", answers: [{ picks: [0] }], env, exec: box.exec }), await approveOrch({ terminal: "t77", request: "toolu_1", allow: true, env, exec: box.exec })]) {
+    expect(r).toMatchObject({ ok: false, code: 404 });
+  }
+  expect(box.acts.length + box.cards.length).toBe(n); // nothing ran for a refused one
+  box.helperError = "no terminal t10 in herdr-core";
+  expect(await readOrchCard({ terminal: "t10", env, exec: box.exec })).toMatchObject({ ok: false, code: 502, error: "no terminal t10 in herdr-core" });
+  box.helperError = null; box.silent = true;
+  expect(await approveOrch({ terminal: "t10", request: "toolu_1", allow: true, env, exec: box.exec })).toMatchObject({ ok: false, code: 502, error: "flockbook-modfeed did not answer: boom" });
+  box.silent = false; box.done = { type: "status" };
+  expect(await approveOrch({ terminal: "t10", request: "toolu_1", allow: true, env, exec: box.exec })).toMatchObject({ ok: false, code: 502, error: "flockbook-modfeed did not say whether the keys went out" });
+  const hung = await readOrchCard({ terminal: "t10", env, timeoutMs: 30, exec: async (c) => (c[0] === "hc" ? box.exec(c) : new Promise(() => {})) });
+  expect(hung).toMatchObject({ ok: false, code: 502 });
+  expect(hung.error).toContain("timed out");
+});
+
+test("serve: GET/POST /api/orch/card, POST /api/orch/answer and /api/orch/approve — the /api/orch/send guards, and a write drops the cached feed", async () => {
+  const file = await feedFile(), box = cardExec();
+  const server = serve({ port: 0, env: { FEED_FILE: file, FLOCKBOOK_MODFEED: MODFEED, HOME: "/h" }, exec: box.exec, chat: quietChat, nudgeEveryMs: 0, notifyFlushMs: 0 });
+  servers.push(server);
+  const base = "http://127.0.0.1:" + server.port;
+  const post = (path, body, headers = {}) => fetch(base + path, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) });
+  const feedRuns = () => box.calls.filter((c) => c[0] === MODFEED && c[1] === "feed" && c[3] === "t10").length;
+  const readFeed = () => fetch(base + "/api/orch/feed?terminal=t10&limit=4").then((r) => r.json());
+
+  const g = await fetch(base + "/api/orch/card?terminal=t10");
+  expect([g.status, g.headers.get("cache-control")]).toEqual([200, "no-store"]);
+  expect(await g.json()).toEqual({ ok: true, terminal: "t10", card: (({ type, ...c }) => c)(QCARD) });
+  expect(box.cards.at(-1)).not.toContain("--all");
+
+  await readFeed();
+  expect(feedRuns()).toBe(1);
+  // a plain read and a draft re-check send no keys: the cached feed stays
+  expect((await post("/api/orch/card", { terminal: "t10", answers: [{ picks: [] }], question: QCARD.question })).status).toBe(200);
+  await readFeed();
+  expect(feedRuns()).toBe(1);
+  // card --all walks the picker: keys went out, the feed is read again
+  expect(await (await post("/api/orch/card", { terminal: "t10", all: true })).json()).toMatchObject({ ok: true, card: { request: "toolu_q" } });
+  expect(box.cards.at(-1)).toContain("--all");
+  await readFeed();
+  expect(feedRuns()).toBe(2);
+
+  const a = await post("/api/orch/answer", { terminal: "t10", request: "toolu_q", answers: [{ picks: [1] }] });
+  expect([a.status, await a.json()]).toEqual([200, { ok: true, terminal: "t10", sent: true, result: "sent", message: null }]);
+  await readFeed();
+  expect(feedRuns()).toBe(3);
+  box.done = { type: "done", result: "changed", message: "It changed on screen." };
+  const p = await post("/api/orch/approve", { terminal: "t10", request: "toolu_1", allow: true });
+  expect([p.status, await p.json()]).toEqual([200, { ok: true, terminal: "t10", sent: false, result: "changed", message: "It changed on screen." }]);
+  expect(box.acts.map((c) => c.slice(1, 7))).toEqual([["answer", "--terminal", "t10", "--request", "toolu_q", "--answers"], ["approve", "--terminal", "t10", "--request", "toolu_1", "--allow"]]);
+  await readFeed();
+  expect(feedRuns()).toBe(4); // changed: something may have moved on screen, read again too
+
+  const acts = box.acts.length;
+  for (const [path, body] of [["/api/orch/answer", { terminal: "t10", request: "toolu_q", answers: [] }], ["/api/orch/answer", { terminal: "t10;id", request: "toolu_q", answers: [{ picks: [0] }] }],
+    ["/api/orch/answer", { terminal: "t10", answers: [{ picks: [0] }] }], ["/api/orch/approve", { terminal: "t10", request: "toolu_1" }], ["/api/orch/approve", { terminal: "t10", request: "-x", allow: true }],
+    ["/api/orch/card", { terminal: "t10", all: 1 }], ["/api/orch/card", "[1]"], ["/api/orch/answer", "null"]]) {
+    expect([path, body, (await post(path, body)).status]).toEqual([path, body, 400]);
+  }
+  expect((await fetch(base + "/api/orch/card?terminal=bad%20id")).status).toBe(400);
+  expect((await fetch(base + "/api/orch/card")).status).toBe(400);
+  expect((await fetch(base + "/api/orch/card?terminal=t77")).status).toBe(404);
+  expect((await post("/api/orch/approve", { terminal: "t77", request: "toolu_1", allow: true })).status).toBe(404);
+  for (const path of ["/api/orch/answer", "/api/orch/approve", "/api/orch/card"]) {
+    const body = { terminal: "t10", request: "toolu_1", allow: true, answers: [{ picks: [0] }], all: true };
+    expect((await post(path, body, { origin: "https://evil.example" })).status).toBe(403);
+    expect((await post(path, body, { "content-type": "text/plain" })).status).toBe(415);
+    expect((await fetch(base + path, { method: "PUT" })).status).toBe(405);
+  }
+  for (const path of ["/api/orch/answer", "/api/orch/approve"]) expect((await fetch(base + path)).status).toBe(405);
+  expect(box.acts.length).toBe(acts); // no refused request reached the helper
+  // the same origin is fine; a helper failure is a 502 with its message
+  expect((await post("/api/orch/approve", { terminal: "t10", request: "toolu_1", allow: false }, { origin: base })).status).toBe(200);
+  box.helperError = "no terminal t10 in herdr-core";
+  const f = await post("/api/orch/answer", { terminal: "t10", request: "toolu_q", answers: [{ picks: [0] }] });
+  expect([f.status, await f.json()]).toEqual([502, { ok: false, terminal: "t10", error: "no terminal t10 in herdr-core" }]);
 });

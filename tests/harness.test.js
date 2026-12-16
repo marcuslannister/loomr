@@ -2,11 +2,14 @@
 // gh, loomr and launchctl, and a loopback server that answers GET only (HEAD / is 404, as cli/serve.js does). Nothing here
 // reaches the real repo, feed, service, GitHub or gh account. Each fault must stop the run at its own stage, in <= 2 KB,
 // with nothing after it having run. The last tests tie the script to the real files it names, so a rename breaks here.
-import { test, expect, afterAll } from "bun:test";
+import { test as bunTest, expect, afterAll } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
+const test = bunTest.concurrent;
+// git itself: macOS's /usr/bin/git is a stub that looks it up again on every call.
+const GIT = Bun.spawnSync(["git", "--exec-path"]).stdout.toString().trim();
 const REPO = join(import.meta.dir, ".."), HARNESS = join(REPO, "scripts/harness.sh");
 const made = [];
 afterAll(() => { for (const b of made) { b.server.stop(true); rmSync(b.root, { recursive: true, force: true }); } });
@@ -53,7 +56,7 @@ const SHIMS = {
 function sandbox() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "loomr-harness-test-"))), repo = join(root, "repo"), origin = join(root, "origin.git");
   const env = {
-    BOX: root, HOME: join(root, "home"), PATH: join(root, "shims") + ":/usr/bin:/bin:/usr/sbin:/sbin", LANG: "en_US.UTF-8",
+    BOX: root, HOME: join(root, "home"), PATH: join(root, "shims") + ":" + GIT + ":/usr/bin:/bin:/usr/sbin:/sbin", LANG: "en_US.UTF-8",
     GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com",
   };
   const git = (dir, ...args) => {
@@ -136,7 +139,7 @@ test("check: all green in <= 1 KB, installs missing deps, writes nothing tracked
   const b = sandbox(), before = b.state();
   const r = await b.run(["check"], { FEED_FILE: "/real/feed.jsonl", HC_TERMINAL_ID: "t1" });
   expectGreen(r, "check"); expectClean(b);
-  expect(b.calls().map((c) => c.split(" --outDir")[0])).toEqual(["bun install --frozen-lockfile", "bun run build", "bun run build", "bun test --timeout 30000", "bun web/smoke.js"]);
+  expect(b.calls().map((c) => c.split(" --outDir")[0])).toEqual(["bun install --frozen-lockfile", "bun run build", "bun run build", "bun test --timeout 30000 --parallel=8", "bun web/smoke.js"]);
   expect(readFileSync(join(b.root, "test-env"), "utf8")).not.toMatch(/^(FEED_|HC_|LOOMR_)/m);
   expect(b.state()).toEqual(before);
   expect(r.out).toMatch(new RegExp("^tree +" + before.head + " clean$", "m"));

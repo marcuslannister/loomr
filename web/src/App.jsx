@@ -33,12 +33,15 @@ export default function App() {
   const [side, setSideState] = createSignal(readSide(localStorage));
   const setSide = (on) => { writeSide(localStorage, on); setSideState(on); };
   const sideOpen = () => wide() && (side() ?? tri());
+  // What the middle column shows instead of the Chat: a live agent's address, or { id, thread } for a settled thread's gone terminal.
+  // The object matches no rail row, and the thread it names is the one that was clicked, whoever else ran on that terminal id.
   const [focus, setFocus] = createSignal(null);
   const tree = createTree({ feed, chat, orch, orchs: createOrchs(), focus, setFocus, valid: (r) => REPO_RE.test(r) });
   const [tab, setTabState] = createSignal(TABS.find((t) => location.hash === "#" + t || localStorage.getItem("loomr.tab") === t) ?? "pending");
   const setTab = (t) => { localStorage.setItem("loomr.tab", t); setTabState(t); };
   const [q, setQ] = createSignal(""), [peek, setPeek] = createSignal(null), [bodies, setBodies] = createSignal({});
-  const [open, setOpen] = createSignal(new Set()), [busy, setBusy] = createSignal(false), [toast, setToast] = createSignal(null);
+  // sending: the threads (or terminal ids) with a send on its way. One per target: a send to A never holds B.
+  const [open, setOpen] = createSignal(new Set()), [sending, setSending] = createSignal(new Set()), [toast, setToast] = createSignal(null);
   const [groups, setGroups] = createSignal(new Set()), [quote, setQuote] = createSignal(null), [unfolded, setUnfolded] = createSignal(new Set());
   const [answered, setAnswered] = createSignal(new Map()), [drawer, setDrawer] = createSignal(false);
   let search;
@@ -79,19 +82,30 @@ export default function App() {
   });
 
   const notify = (ok, text) => setToast({ ok, text, at: Date.now() });
+  const hold = (to, on) => setSending((s) => { const n = new Set(s); if (on) n.add(to); else n.delete(to); return n; });
+  // A second send to the same target while one is on its way says so (the caller keeps the text); never a silent drop.
+  const held = (to) => { if (!sending().has(to)) return false; notify(false, "Still sending the last message → " + to); return true; };
+  const failed = (to, err) => "Failed " + (err.step || "http") + " → " + to + " · " + err.message;
+  // The text reached the terminal but the log write failed (err.sent): delivered, so no resend that would give it twice.
+  const unlogged = (err) => "Delivered → " + err.sent + " · not logged: " + err.message;
   async function deliver(to, path, body, done) {
     body.text = String(body.text ?? "").trim();
-    if (!body.text || busy()) return false;
-    setBusy(true); notify(true, "Sending → " + to);
+    if (!body.text || held(to)) return false;
+    hold(to, true); notify(true, "Sending → " + to);
     try { notify(true, done(await api(path, body))); delete drafts[to]; return true; }
-    catch (err) { notify(false, "Failed " + (err.step || "http") + " → " + to + " · " + err.message); return false; }
-    finally { setBusy(false); feed.reload(); }
+    catch (err) {
+      if (err.sent) { notify(false, unlogged(err)); delete drafts[to]; return true; }
+      notify(false, failed(to, err)); return false;
+    }
+    finally { hold(to, false); feed.reload(); }
   }
   const replied = (thread) => (j) => "Delivered → " + (j.sent || thread) + " · logged as your reply";
   const act = {
     get now() { return Date.parse(d()?.now ?? "") || Date.now(); },
-    get bodies() { return bodies(); }, drafts, get busy() { return busy(); }, get open() { return open(); },
+    get bodies() { return bodies(); }, drafts, sending: (to) => sending().has(to), get open() { return open(); },
     peek: (id) => (wide() ? setFocus(id) : setPeek(id)), term: setPeek,
+    get wide() { return wide(); },
+    past: (thread, id) => { if (wide()) setFocus({ id, thread }); },
     toggle: (id) => setOpen((s) => toggled(s, id)),
     get snoozed() { return snz.map(); }, get groups() { return groups(); }, get unfolded() { return unfolded(); }, get answered() { return answered(); },
     // A compact Threads row opens into its full card; folding it again also closes its history.
@@ -120,14 +134,16 @@ export default function App() {
     // An Inbox answer (an option or a custom reply): the card leaves at once; a failed send brings it back with a toast.
     async answer(thread, text) {
       text = String(text ?? "").trim();
-      if (!text) return false;
+      if (!text || held(thread)) return false;
+      hold(thread, true);
       setAnswered((m) => new Map(m).set(thread, Date.now()));
       try { notify(true, replied(thread)(await api("/api/reply", { thread, text }))); return true; }
       catch (err) {
+        if (err.sent) { notify(false, unlogged(err)); return true; }
         setAnswered((m) => { const n = new Map(m); n.delete(thread); return n; });
-        notify(false, "Failed " + (err.step || "http") + " → " + thread + " · " + err.message);
+        notify(false, failed(thread, err));
         return false;
-      } finally { feed.reload(); }
+      } finally { hold(thread, false); feed.reload(); }
     },
     toInbox: (t) => {
       setFocus(null); setTab("pending");
@@ -160,7 +176,7 @@ export default function App() {
   );
   const chatThreads = createMemo(() => (feed.all()?.threads ?? []).filter((t) => t.repo === chat.repo));
   const chatView = () => <Chat chat={chat} orch={orch} threads={chatThreads()} events={feed.all()?.events ?? {}} act={act} repos={d()?.repos ?? []} quote={quote()} onQuoted={() => setQuote(null)} lead={expandBtn()} phone={!wide()} picker={wide() && !sideOpen()} />;
-  const center = () => <Show when={focus()} keyed fallback={chatView()}>{(id) => <WorkerView id={id} data={feed.all()} onBack={() => setFocus(null)} act={act} lead={expandBtn()} />}</Show>;
+  const center = () => <Show when={focus()} keyed fallback={chatView()}>{(f) => <WorkerView id={f.id ?? f} thread={f.thread} data={feed.all()} onBack={() => setFocus(null)} act={act} lead={expandBtn()} />}</Show>;
   // The phone's one project label: over the Chat the project it talks to (the scope may be All), elsewhere the scope.
   const here = () => (tab() === "chat" && !focus() && chat.repo) || feed.repo() || "All";
   const themeBtn = () => (

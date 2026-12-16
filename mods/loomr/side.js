@@ -8,17 +8,25 @@ import { openMenu, spaceItems } from "./menu.js";
 import { showSettings, icon, showSpace, toggleSidebar, peekClosed, PEEK_W, PEEK_GAP, SPRING } from "./state.js";
 import { statusMark, alertMark, lightsRoom, startTop } from "./top.js";
 import { dragger, dropPlace } from "./drag.js";
-import { sideTabs, sideRows, sideTools, SIDE_HEAD_H, openNewTab, orchMode, toggleOrchMode, orchSpaces, isSpaceOpen, setSpaceOpen, blockedKeys, foldButton } from "./loomr.js";
-import { buriedNeeds } from "./pure.js";
+import { sideTabs, sideRows, sideTools, SIDE_HEAD_H, openNewTab, orchMode, toggleOrchMode, orchSpaces, isSpaceOpen, setSpaceOpen, blockedKeys, spaceStatus, foldButton } from "./loomr.js";
+import { buriedNeeds, SIDE_PL, SIDE_ICON } from "./pure.js";
 import { LeadNames } from "./leadname.js";
 
 const drag = dragger("y");
 
-// Status marks for a space's tabs: all of them up to 5, else the first 3 and "+N".
-export function tabMarks(tabs) {
-  const live = tabs.filter((t) => t.status);
-  if (live.length <= 5) return { shown: live, more: 0 };
-  return { shown: live.slice(0, 3), more: live.length - 3 };
+// The quiet track of an off switch: the web's --off over either sheet (#d9d9d9 over white, #3a3a3a over the dark chrome).
+export const SWITCH_OFF = "#8080804d";
+// The Lead mode switch, drawn as the web rail's Toggle (web/src/herd.jsx): a 20 x 12 track, ink with its knob at the right when
+// on, a quiet grey with it at the left when off; then the word in grey, and the "!" while Lead mode hides something blocked.
+function leadSwitch(t, on, buried, flip, stop) {
+  return h_flex().id("side-orch-mode").h(20).px(4).mr(4).flex_none().gap(6).items_center().rounded(6)
+    .text_size(12).text_color(t.muted).hover((s) => s.text_color(t.foreground))
+    .tooltip(on ? "Show all workspaces" : "Only Leads and their workers")
+    .on_mouse_down("left", stop).on_click(flip)
+    .child(div().id("side-orch-mode-track").relative().w(20).h(12).flex_none().rounded(6).bg(on ? t.accent : SWITCH_OFF)
+      .child(div().id("side-orch-mode-knob").absolute().top(2).left(on ? 10 : 2).size(8).rounded(4).bg(t.chrome).spring("left", SPRING)))
+    .child("Lead")
+    .when(Boolean(buried), (el) => el.child(buried));
 }
 
 export class SideView {
@@ -59,10 +67,10 @@ export class SideView {
     const dragging = drag.shown;
     const lineOn = dragging && dropPlace(list, dragging) >= 0 ? dragging.target : null;
     const space = (s) => {
-      const { shown, more } = tabMarks(squads ? squads.get(s.id).filter((r) => r.lead).map((r) => r.tab) : s.tabs ?? []);
+      const status = spaceStatus((squads ?? rows).get(s.id));
       const line = lineOn?.id === s.id ? lineOn : null, open = isSpaceOpen(s), alert = alertMark(`space-${s.id}`, needs.get(s.id).size, t);
       const fold = foldButton(t, `space-${s.id}-fold`, open, open ? "Fold workspace" : "Unfold workspace", () => setSpaceOpen(s, !open));
-      return h_flex().id(`space-${s.id}`).relative().h(34).pl(8).pr(12).gap(5).items_center().rounded(17)
+      return h_flex().id(`space-${s.id}`).relative().h(34).pl(SIDE_PL).pr(12).gap(8).items_center().rounded(17)
         .bg(s.active ? t.selected : t.chrome).when(!dragging, (el) => el.hover((x) => x.bg(s.active ? t.selected : t.hover)))
         .when(dragging?.id === s.id, (el) => el.opacity(0.45))
         .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); drag.press(s.id, e); })
@@ -78,12 +86,11 @@ export class SideView {
         .when(Boolean(line), (el) => el.child(div().id("space-drop-line").absolute().left(4).right(4).h(2).rounded(1).bg(t.accent)
           .when(line.after, (l) => l.bottom(-1.5)).when(!line.after, (l) => l.top(-1.5))))
         .child(fold)
+        // Its one status, in the column of the Lead rows' marks below (the gap is sideTabs' inset); kept when empty, so names line up.
+        .child(h_flex().id(`space-status-${s.id}`).w(SIDE_ICON).flex_none().justify_center().when(Boolean(status), (el) => el.child(statusMark(status, t))))
         .child(div().id(`space-name-${s.id}`).flex_1().min_w(0).truncate().text_size(13.5)
           .font_weight(s.active ? 600 : 500).text_color(s.active ? t.foreground : t.muted).child(s.name))
-        .child(h_flex().gap(4).items_center().flex_none()
-          .children(shown.map((tab) => statusMark(tab.status, t) ?? div().size(6).rounded(3).bg(t.dim)))
-          .when(more > 0, (el) => el.child(div().text_size(11).text_color(t.muted).child(`+${more}`)))
-          .when(Boolean(alert), (el) => el.child(alert)));
+        .when(Boolean(alert), (el) => el.child(alert));
     };
 
     const inset = this.floating ? PEEK_GAP + 1 : 0;
@@ -103,11 +110,7 @@ export class SideView {
       .child(row("side-new", "plus", "New tab", openNewTab))
       .child(h_flex().mt(14).mb(2).px(12).items_center()
         .child(div().flex_1().text_size(11.5).font_semibold().text_color(t.muted).child("Workspaces"))
-        .child(div().id("side-orch-mode").h(20).px(7).mr(4).flex_none().flex().gap(5).items_center().rounded(10).text_size(10.5).font_weight(600)
-          .bg(squads ? t.selected : t.chrome).text_color(squads ? t.foreground : t.dim)
-          .tooltip(squads ? "Show all workspaces" : "Only Leads and their workers")
-          .hover((s) => s.bg(squads ? t.selected : t.hover).text_color(t.foreground))
-          .on_mouse_down("left", stop).on_click(flip).child("Lead").when(Boolean(buried), (el) => el.child(buried)))
+        .child(leadSwitch(t, Boolean(squads), buried, flip, stop))
         .child(div().id("space-new").size(20).rounded(10).flex().items_center().justify_center().text_color(t.muted)
           .hover((s) => s.bg(t.hover)).on_mouse_down("left", stop).on_click(() => run("space.new"))
           .child(svg(icon("plus")).size(12))))

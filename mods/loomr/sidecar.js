@@ -1,6 +1,7 @@
 // Calls the sidecar (docs/protocol.md): one command per exec, JSON Lines back.
 import { exec, hc, home, appHome, window, readTextFile, writeTextFile } from "herdr";
 import { agyLost, findAgyLog, recoverAgyLog } from "./agylog.js";
+import { bare } from "./pure.js";
 
 export const PROTOCOL = 1;
 export const sidecarPath = () => `${appHome()}/flockbook/bin/flockbook-modfeed`;
@@ -58,8 +59,8 @@ export const forgetCommands = () => { known = null; };
 // An AGY agent whose log the helper does not find (agylog.js): the log is looked up here and put in the helper's cache.
 const local = (terminal) => ({ terminal, home: home(), exec: ([cmd, ...args]) => (cmd === "hc" ? hc(args) : exec(cmd, args, { timeout: 5000 })) });
 const recover = (terminal) => recoverAgyLog({ ...local(terminal), read: () => readTextFile(cachePath()), write: (text, was) => writeTextFile(cachePath(), text, was) });
-// What the helper keeps about a terminal, else null; and whether that is: an AGY agent, its log not found.
-async function entryOf(terminal) { try { return JSON.parse(await readTextFile(cachePath())).entries?.[terminal] ?? null; } catch { return null; } }
+// What the helper keeps about a terminal (its cache names it bare), else null; and whether that is: an AGY agent, its log not found.
+async function entryOf(terminal) { try { return JSON.parse(await readTextFile(cachePath())).entries?.[bare(terminal)] ?? null; } catch { return null; } }
 async function unplaced(terminal) { const e = await entryOf(terminal); return e?.kind === "agy" && !e.path; }
 // A read that came back as if there were no log (`lost`), for such an agent: once more with its log in the cache.
 async function read(terminal, ask, lost) {
@@ -69,7 +70,7 @@ async function read(terminal, ask, lost) {
   return again.error || lost(again) ? first : again;
 }
 const moved = (a) => a.error?.code === "moved";
-const placed = new Map();   // terminal → { path, process }: the AGY log last read, and the process it was read for
+const placed = new Map();   // bare terminal → { path, process }: the AGY log last read, and the process it was read for
 
 // The commands, with the cache file the sidecar keeps.
 // `pictures`: rows with pictures say where they are (`pics`); only for a terminal on this machine, when the helper has `picture`.
@@ -81,14 +82,14 @@ export async function feed(terminal, cursor, pictures = false) {
   if (first.error) return first;
   let a = first;
   if (agyLost(first.lines) && (await recover(terminal))) { const again = await ask(); if (!again.error && !agyLost(again.lines)) a = again; }
-  const log = a.lines.find((l) => l.type === "log"), was = placed.get(terminal);
+  const id = bare(terminal), log = a.lines.find((l) => l.type === "log"), was = placed.get(id);
   if (agyLost(a.lines)) {
     if (!was?.process) return a;
     const now = await entryOf(terminal);   // none: the helper is writing it
     return !now || now.process === was.process ? { ...a, held: true } : a;
   }
-  if (log?.agent !== "agy") placed.delete(terminal);
-  else if (log.path !== was?.path || !was.process) placed.set(terminal, { path: log.path, process: (await entryOf(terminal))?.process ?? null });
+  if (log?.agent !== "agy") placed.delete(id);
+  else if (log.path !== was?.path || !was.process) placed.set(id, { path: log.path, process: (await entryOf(terminal))?.process ?? null });
   return a;
 }
 // --cache: the log is found as `feed` found it (the cache's entry), so the same log answers; these reads do not change the cache.

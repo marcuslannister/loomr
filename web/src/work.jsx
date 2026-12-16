@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, onSettled } from "solid-js";
 import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, Inbox, Link2, ListTree, Pencil, Quote, RotateCcw, RotateCw, SquareTerminal, X } from "./icons.jsx";
-import { pendingOf, deliverableGroups, GROUP_ROWS, sliceGroup, SNOOZE_1D_MS, SNOOZE_3D_MS, cardStatus, isCompactGroup, compactRow, rowTerminal, pastWorker, eventBodyText, evidenceUrl, historySlice, HISTORY_PAGE, HISTORY_STEP, summaryOf, SUMMARY_CHARS, plain, ACTION, choicesOf, age, clip, hrefOf } from "../../mods/spec01-panel/panel.js";
+import { pendingOf, deliverableGroups, GROUP_ROWS, sliceGroup, SNOOZE_1D_MS, SNOOZE_3D_MS, cardStatus, isCompactGroup, compactRow, freshCount, rowTerminal, pastWorker, eventBodyText, evidenceUrl, historySlice, HISTORY_PAGE, HISTORY_STEP, summaryOf, SUMMARY_CHARS, plain, ACTION, choicesOf, age, clip, hrefOf } from "../../mods/spec01-panel/panel.js";
 import { Button, buttonVariants, ScrollArea, Sheet, Skeleton, cn } from "./ui.jsx";
 import { Body, ConfirmPick, DecisionOptions, Empty, ExpandToggle, Markdown, Mono, ReplyBox, TermBadge, createPick } from "./bits.jsx";
 import { createTerminal } from "./data.js";
@@ -10,7 +10,7 @@ const BLOCKED = { awaiting_approval: "Approval", needs_input: "Needs input" };
 const KIND_TONE = { blocked: "font-[560] text-ink", evidence: "font-[560] text-ink", decision: "font-[560] text-ink" };
 const TL_DOT = { blocked: "red", decision: "ink", evidence: "ink" };
 const GROUP_STEP = 25;
-const DOT_TONE = { blocked: "red", working: "green" };
+const DOT_TONE = { blocked: "red", working: "green", unverified: "amber" };
 const OPTS_SHOWN = 4;
 
 // Quote answers on itself: "Quoted" for a moment, in the room both words share, so nothing beside it moves.
@@ -35,9 +35,11 @@ function QuoteButton(props) {
     </button>
   );
 }
+// A settled thread's head carries the same quiet ✓ as its folded row, in place of the dot.
+const VerifiedMark = (props) => <span data-verified-mark data-task-status={props.status} title={props.title} class="w-1.5 shrink-0 text-center text-[11.5px] leading-none text-ink-3">{props.mark}</span>;
 const Kick = (props) => (
   <div class={cn("kick", props.class)}>
-    <span class={cn("dot", props.dot)} />
+    <Show when={props.mark} fallback={<span class={cn("dot", props.dot)} />}><VerifiedMark mark={props.mark} title={props.label} /></Show>
     <b data-task-status={props.status} data-terminal-blocked={props.blockedTerm} title={props.title}>{props.label}</b>
     <span class="sep">·</span><span class="shrink-0 tabular-nums">{props.age}</span>
     <Show when={props.repo}><span class="sep">·</span><span class="min-w-0 truncate">#{props.repo}</span></Show>
@@ -248,19 +250,20 @@ export function Evidence(props) {
   );
 }
 
-const SEARCH_ORDER = [["needsYou", "Inbox"], ["inProgress", "Active"], ["recent", "Recent"], ["stalled", "Stalled"], ["snoozed", "Snoozed"], ["archived", "Older"], ["queued", "Queued"]];
-const FOLDED = [["recent", "Recent"], ["stalled", "Stalled"], ["snoozed", "Snoozed"], ["archived", "Older"], ["queued", "Queued"]];
+const SEARCH_ORDER = [["needsYou", "Inbox"], ["live", "Live"], ["unverified", "Unverified"], ["verified", "Verified"], ["snoozed", "Snoozed"]];
+const FOLDED = [["verified", "Verified"], ["snoozed", "Snoozed"]];
 
-// The Threads tab: Herdr's deliverableGroups projection. Only Active opens; Recent and the rest fold to a header row; 5 rows per group until Show more.
+// The Threads tab: Herdr's deliverableGroups projection, one group per state. Live and Unverified open (Unverified up to its fresh rows,
+// then one "+N older" row); Verified and Snoozed fold to a header row, 5 rows at a time until Show more.
 export function Deliverables(props) {
   const groups = createMemo(() => deliverableGroups(props.threads, props.events, { now: props.act.now, snoozed: props.act.snoozed, query: props.q }));
   const [limits, setLimits] = createSignal({});
   createEffect(() => [props.repo, props.q], () => { setLimits({}); }, { defer: true });
   const searching = () => Boolean(props.q?.trim());
-  const folded = () => FOLDED.reduce((n, [k]) => n + groups()[k].length, 0);
-  const section = (key, title, fold = false) => (
-    <Group key={key} title={title} folded={fold} items={groups()[key]} searching={searching()} limit={limits()[key] ?? GROUP_ROWS}
-      more={() => setLimits((m) => ({ ...m, [key]: (m[key] ?? GROUP_ROWS) + GROUP_STEP }))}
+  const rest = () => groups().unverified.length + FOLDED.reduce((n, [k]) => n + groups()[k].length, 0);
+  const section = (key, title, fold = false, fresh = null) => (
+    <Group key={key} title={title} folded={fold} items={groups()[key]} searching={searching()} fresh={searching() ? null : fresh} limit={limits()[key] ?? fresh ?? GROUP_ROWS}
+      more={() => setLimits((m) => ({ ...m, [key]: fresh != null && !searching() ? true : (m[key] ?? GROUP_ROWS) + GROUP_STEP }))}
       less={() => setLimits((m) => { const n = { ...m }; delete n[key]; return n; })}
       events={props.events} repo={props.repo} act={props.act} />
   );
@@ -270,10 +273,11 @@ export function Deliverables(props) {
         <div class="flex min-w-0 flex-col gap-3">{SEARCH_ORDER.map(([k, title]) => section(k, title))}</div>
       </Show>
     }>
-      <Show when={groups().inProgress.length || folded()} fallback={<Empty icon={ListTree} title="No threads yet" />}>
+      <Show when={groups().live.length || rest()} fallback={<Empty icon={ListTree} title="No threads yet" />}>
         <div class="flex min-w-0 flex-col gap-3">
-        {section("inProgress", "Active")}
-        <Show when={!groups().inProgress.length}><p class="py-3 text-center text-[12.5px] text-ink-3">{groups().recent.length ? "Nothing active" : "Nothing active or done in the last 48h"}</p></Show>
+        {section("live", "Live")}
+        <Show when={!groups().live.length}><p class="py-3 text-center text-[12.5px] text-ink-3">Nothing live</p></Show>
+        {section("unverified", "Unverified", false, freshCount(groups().unverified, props.act.now))}
         <div class="flex min-w-0 flex-col gap-px">{FOLDED.map(([k, title]) => section(k, title, true))}</div>
         </div>
       </Show>
@@ -284,7 +288,8 @@ export function Deliverables(props) {
 function Group(props) {
   const isOpen = () => props.searching || !props.folded || props.act.groups.has(props.key);
   const slice = createMemo(() => (isOpen() ? sliceGroup(props.items, props.limit) : { shown: [], rest: 0 }));
-  const expandedMore = () => props.limit > GROUP_ROWS && props.items.length > GROUP_ROWS;
+  const aged = () => props.fresh != null;
+  const expandedMore = () => (aged() ? props.limit === true && props.items.length > props.fresh : props.limit > GROUP_ROWS && props.items.length > GROUP_ROWS);
   const compactList = () => isCompactGroup(props.key);
   return (
     <Show when={props.items.length}>
@@ -303,7 +308,7 @@ function Group(props) {
             )}</For>
           </div>
           <Show when={slice().rest > 0}>
-            <button type="button" data-group-more={props.key} onClick={() => props.more()} class="grp mt-1 justify-center pl-3">Show more</button>
+            <button type="button" data-group-more={props.key} onClick={() => props.more()} class="grp mt-1 justify-center pl-3">{aged() ? `+${slice().rest} older` : "Show more"}</button>
           </Show>
           <Show when={slice().rest === 0 && expandedMore()}>
             <button type="button" onClick={() => props.less()} class="grp mt-1 justify-center pl-3">Show less</button>
@@ -314,14 +319,14 @@ function Group(props) {
   );
 }
 
-// Every Threads group but Active: one line (title, status dot, time) until clicked; a click opens the full card in place.
+// Every Threads group but Live: one line (title, status dot, time) until clicked; a click opens the full card in place.
 function CompactRow(props) {
   const r = () => compactRow(props.c, props.group, Date.now());
   return (
     <article data-stream-card={props.c.thread.thread} data-compact="row" class="min-w-0">
       <button type="button" data-compact-row={props.c.thread.thread} aria-expanded="false" onClick={() => props.act.unfold(props.c.thread.thread)} title={r().title} class="trow">
-        <Show when={r().mark} fallback={<span data-task-status={r().label} title={r().label} class={cn("dot", r().label === "Stalled" ? "" : DOT_TONE[r().tone] ?? (r().tone === "idle" ? "hollow" : ""))} />}>
-          <span data-task-status={r().label} data-verified-mark title={r().label} class="w-1.5 shrink-0 text-center text-[11.5px] leading-none text-ink-3">{r().mark}</span>
+        <Show when={r().mark} fallback={<span data-task-status={r().label} data-tone={r().tone} title={r().label} class={cn("dot", DOT_TONE[r().tone] ?? "hollow")} />}>
+          <VerifiedMark mark={r().mark} title={r().label} status={r().label} />
         </Show>
         <span data-row-title class="t">{r().title}</span>
         <span data-row-time class="a">{r().time}</span>
@@ -356,12 +361,10 @@ function FullCard(props) {
   const term = () => tag().term, past = () => tag().past;
   const parked = () => props.grp === "snoozed" && Boolean(props.c.snoozedUntil);
   const st = () => cardStatus(props.c, props.grp, Date.now());
-  const dot = () => (st().terminal ? "red pulse" : st().label === "Stalled" ? "" : DOT_TONE[st().tone] ?? "");
+  const dot = () => (st().terminal ? "red pulse" : DOT_TONE[st().tone] ?? "");
   const calm = () => st().tone === "working" && !st().terminal;
-  const waits = () => !parked() && !st().terminal && st().tone === "blocked" && (t().status === "blocked" || props.grp === "needsYou");
-  const rawBody = () => (props.grp === "stalled" && !props.c.matched
-    ? [`Goal: ${props.c.goalText || t().title || t().thread}`, props.c.progressText ? `Last: ${props.c.progressText}` : null].filter(Boolean).join(" · ")
-    : (e() ? eventBodyText(e()) : (t().blocked_reason ? plain(t().blocked_reason) : "")));
+  const waits = () => !parked() && !st().terminal && st().tone === "blocked";
+  const rawBody = () => (e() ? eventBodyText(e()) : (t().blocked_reason ? plain(t().blocked_reason) : ""));
   const sum = () => (rawBody() ? summaryOf(rawBody(), SUMMARY_CHARS) : { text: "", full: "", clipped: false });
   const full = () => (e() ? props.act.bodies[e().id] : undefined);
   const canExpandBody = () => Boolean(e() && (e().body_ref || sum().clipped || full() != null));
@@ -371,7 +374,7 @@ function FullCard(props) {
   const extraArtifacts = () => { const ev = e()?.evidence ? evidenceUrl(e().evidence) : null; return (props.c.artifacts ?? []).filter((a) => a?.url && a.url !== ev).slice(0, 2); };
   const head = () => (
     <>
-      <Kick class={props.compact && "pr-8"} dot={dot()} label={st().label} status={st().label} blockedTerm={st().terminal ? t().terminal ?? "" : undefined}
+      <Kick class={props.compact && "pr-8"} dot={dot()} mark={st().mark} label={st().label} status={st().label} blockedTerm={st().terminal ? t().terminal ?? "" : undefined}
         title={st().terminal ? "Terminal blocked: @" + (t().terminal ?? "?") + " waits on a prompt" : undefined}
         age={age(t().updated, props.act.now)} repo={props.showRepo ? t().repo : null} />
       <Show when={props.compact} fallback={<h3 class={cn("card-title clamp-2", calm() && "font-medium")} title={t().title ?? t().thread}>{t().title ?? t().thread}</h3>}>
@@ -419,7 +422,13 @@ function FullCard(props) {
 
       <div data-card-foot class="foot mt-2">
         <Show when={term()}><TermBadge id={term()} prefix="@" onPeek={props.act.peek} /></Show>
-        <Show when={past()}><span data-past-worker title={past() + " · no longer live"} class="min-w-0 truncate font-mono text-[12px] text-ink-3">{past()}</span></Show>
+        <Show when={past()}>
+          {/* A gone terminal has nothing to peek. On a desk its @id opens this thread's own record in the middle column; on a phone it stays a label. */}
+          <Show when={props.act.wide && past().startsWith("@")} fallback={<span data-past-worker title={past() + " · no longer live"} class="min-w-0 truncate font-mono text-[12px] text-ink-3">{past()}</span>}>
+            <button type="button" data-past-worker title={past() + " · no longer live"} onClick={() => props.act.past(t().thread, past().slice(1))}
+              class="min-w-0 cursor-pointer truncate rounded font-mono text-[12px] text-ink-3 transition-colors hover:text-ink">{past()}</button>
+          </Show>
+        </Show>
         <div class="ml-auto flex shrink-0 items-center gap-0.5">
           <Show when={props.c.count > 0}>
             <button type="button" class="ghost" data-history-toggle={t().thread} aria-expanded={open() ? "true" : "false"} onClick={toggleHistory}>
