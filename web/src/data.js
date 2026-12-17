@@ -51,6 +51,32 @@ export function loadSkills(repo) {
   return box.list;
 }
 
+// The prompt library (/api/prompts), one for the whole page: kept across a Chat that comes and goes, read again every
+// PROMPTS_POLL_MS and when the page shows, so a prompt written on the desk reaches the phone. list is null until the first read.
+const PROMPTS_POLL_MS = 30_000;
+const [library, setLibrary] = createSignal({ list: null, error: "" });
+let promptsTurn = 0, promptsQueue = Promise.resolve();
+// Equal contents keep the old list, so a poll redraws nothing.
+const landPrompts = (list) => { promptsTurn++; setLibrary((o) => ({ list: JSON.stringify(o.list) === JSON.stringify(list) ? o.list : list, error: "" })); };
+const readPrompts = async () => {
+  const my = ++promptsTurn; // a read that began before a save landed would bring the old list back
+  try { const { prompts } = await api("/api/prompts"); if (my === promptsTurn) landPrompts(prompts); }
+  catch (err) { if (my === promptsTurn) setLibrary((o) => ({ ...o, error: err.message })); }
+};
+// One change at a time, each made on the list as the server has it now: a stale tab never saves over another's prompts.
+const changePrompts = (edit) => {
+  const run = promptsQueue.then(async () => {
+    const { prompts } = await api("/api/prompts");
+    landPrompts((await api("/api/prompts/save", { prompts: edit(prompts) })).prompts);
+  });
+  promptsQueue = run.catch(() => {});
+  return run;
+};
+export function createPrompts() {
+  onSettled(() => { readPrompts(); return every(PROMPTS_POLL_MS, readPrompts); });
+  return { get list() { return library().list ?? []; }, get loaded() { return library().list !== null; }, get error() { return library().error; }, change: changePrompts };
+}
+
 // A polling loop that runs while the page is visible (and once at once on becoming visible); returns its stop.
 const every = (ms, run) => {
   const t = setInterval(() => { if (!document.hidden) run(false); }, ms), vis = () => { if (!document.hidden) run(true); };

@@ -18,6 +18,8 @@
 // Pictures: the faked modfeed has `picture` (feed --pictures rows carry pics, `picture` writes real PNGs), so row thumbnails
 // load through the /api/orch/pic allowlist and open a lightbox; the composer uploads (picker, paste, drop) into a throwaway
 // HERDR_HOME paste folder and sends image-only and text+image messages as Herdr's withFiles text.
+// Prompts: the manager writes the one library (prompts.json beside the feed), a pinned prompt is a button over the composer
+// that inserts or sends, and "/" expands any of them.
 // Uses Playwright's cached chrome-headless-shell (never the user's Chrome, so no keychain prompt); CHROME_PATH overrides.
 import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, renameSync, writeFileSync, readdirSync, existsSync } from "node:fs";
 import { deflateSync } from "node:zlib";
@@ -35,7 +37,7 @@ const out = process.argv[2] ?? "/tmp/loomr-web-deliv-shots";
 mkdirSync(out, { recursive: true });
 
 // Every scene runs at once, in a process with a feed, servers and a browser of its own. LOOMR_SMOKE_SCENE=<name> runs one alone.
-const SCENES = ["desk", "scroll", "worker", "lead", "rename", "inbox", "threads", "sizes", "phone", "phoneBar", "offline", "deckPhone", "deck", "deckConfirm", "cards", "sends", "outline", "outlinePhone", "copy", "slash"];
+const SCENES = ["desk", "scroll", "worker", "lead", "rename", "inbox", "threads", "sizes", "phone", "phoneBar", "offline", "deckPhone", "deck", "deckConfirm", "cards", "sends", "outline", "outlinePhone", "copy", "slash", "prompts"];
 const only = process.env.LOOMR_SMOKE_SCENE;
 const report = (checks) => {
   const failed = checks.filter(([, ok]) => !ok).length;
@@ -3458,6 +3460,129 @@ scenes.slash = async () => {
       await box.press("Escape");
       await menu.waitFor({ state: "detached" });
       await type("/d"); // the same text typed anew is not dismissed
+    });
+    await page.context().close();
+  }
+};
+
+scenes.prompts = async () => {
+  const library = () => JSON.parse(readFileSync(join(dir, "prompts.json"), "utf8"));
+  const SIMPLER = "Could this be simpler?\nShow me the smallest change that still works.", GO = "Looks good, go ahead.";
+  for (const [name, opts] of [["desktop", { viewport: { width: 1440, height: 900 }, colorScheme: "light" }], ["phone", { viewport: { width: 390, height: 844 }, colorScheme: "light", isMobile: true, hasTouch: true }]]) {
+    const phone = name === "phone";
+    writeFileSync(join(dir, "prompts.json"), "[]");
+    const page = await open(opts);
+    if (phone) await page.locator('[role="tab"][data-tab="chat"]').click();
+    const chatPane = page.locator('section[aria-label="Lead chat"][data-chat-mode="herdr"]');
+    const box = chatPane.locator("[data-composer]"), strip = chatPane.locator("[data-pinned-prompts]"), pill = (id) => strip.locator('[data-pinned-prompt="' + id + '"]');
+    const opener = chatPane.getByRole("button", { name: "Prompts", exact: true }), manager = page.getByRole("dialog", { name: "Prompts" }), form = manager.locator("[data-prompt-form]");
+    const row = (id) => manager.locator('[data-prompt="' + id + '"]');
+    const press = (loc) => (phone ? loc.tap() : loc.click());
+    const on = (toggle, want) => form.locator('[data-prompt-toggle="' + toggle + '"][aria-checked="' + want + '"]').waitFor();
+    const focused = async () => { if (!(await box.evaluate((el) => el === document.activeElement))) throw new Error("the composer is not focused"); };
+    const inside = async (w) => {
+      await assertNoOverflow(page);
+      const m = await manager.evaluate((el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, h: innerHeight, wide: [...el.querySelectorAll("*")].filter((x) => x.getBoundingClientRect().width > 0 && x.getBoundingClientRect().right > r.right + 1).length }; });
+      if (m.left < 0 || m.right > w || m.top < 0 || m.bottom > m.h || m.wide) throw new Error("the manager does not fit " + w + "px: " + JSON.stringify(m));
+    };
+
+    await step(name + " prompts: no strip without a pinned prompt; the toolbar button opens the manager, a new prompt gets its slug from its label, and its pill shows over the composer", async () => {
+      await box.waitFor();
+      const bare = (await box.boundingBox()).y;
+      if (await strip.count()) throw new Error("a strip with nothing pinned");
+      await press(opener);
+      await manager.locator("[data-prompts-empty]").waitFor();
+      await press(manager.locator("[data-prompt-new]"));
+      await form.getByLabel("Label").fill("Could be simpler?");
+      await valueOf(form.getByLabel("Slug"), "could-be-simpler");
+      await form.getByLabel("Prompt", { exact: true }).fill(SIMPLER);
+      await on("pin", true); await on("autoSend", false);
+      await inside(opts.viewport.width);
+      await assertInkOnly(page, "the prompt form");
+      await page.screenshot({ path: join(out, name + "-prompt-form.png") });
+      await press(form.locator("[data-prompt-save]"));
+      await row("could-be-simpler").getByText("Could be simpler?").waitFor();
+      same(library(), [{ id: "could-be-simpler", label: "Could be simpler?", text: SIMPLER, pin: true, autoSend: false }], "prompts.json");
+      await press(manager.locator("[data-prompt-new]"));
+      await form.getByLabel("Label").fill("就这么做");
+      await form.getByLabel("Slug").fill("Go Ahead");
+      await valueOf(form.getByLabel("Slug"), "go-ahead");
+      await form.getByLabel("Prompt", { exact: true }).fill(GO);
+      await press(form.locator('[data-prompt-toggle="autoSend"]'));
+      await on("autoSend", true);
+      await press(form.locator("[data-prompt-save]"));
+      await row("go-ahead").waitFor();
+      for (const w of phone ? [390, 320] : [1440]) { await page.setViewportSize({ width: w, height: opts.viewport.height }); await inside(w); }
+      await page.setViewportSize(opts.viewport);
+      await page.screenshot({ path: join(out, name + "-prompts-manager.png") });
+      await page.keyboard.press("Escape");
+      await manager.waitFor({ state: "detached" });
+      const at = await pill("could-be-simpler").boundingBox(), c = await box.boundingBox();
+      if (at.height < (phone ? 36 : 32) || at.y + at.height > c.y) throw new Error("pill " + JSON.stringify(at) + ", composer " + JSON.stringify(c));
+      if (Math.abs(c.y - bare) > 1) throw new Error("the composer moved from " + bare + " to " + c.y);
+      await assertNoOverflow(page);
+      await assertInkOnly(page, "the pinned strip");
+      await page.screenshot({ path: join(out, name + "-prompts-strip.png") });
+    });
+    await step(name + " prompts: a pinned prompt joins the draft and keeps the composer focused; a Send-immediately one goes to the Lead alone, the draft kept", async () => {
+      const before = sends.length;
+      await press(pill("could-be-simpler"));
+      await valueOf(box, SIMPLER);
+      await focused();
+      await box.fill("The rail");
+      await page.waitForTimeout(600); // past the double-tap window: a new tap
+      await press(pill("could-be-simpler"));
+      await valueOf(box, "The rail\n" + SIMPLER);
+      await focused();
+      if (sends.length !== before) throw new Error("an insert was sent");
+      if (phone) { await pill("go-ahead").tap(); await pill("go-ahead").tap(); } else await pill("go-ahead").dblclick(); // a double tap sends once
+      await chatPane.locator('[data-row="user"]').getByText(GO).last().waitFor();
+      await chatPane.getByText("\u6536\u5230\uff1a" + GO).last().waitFor();
+      same(sends.slice(before), [["t1", GO]], "hc send");
+      await valueOf(box, "The rail\n" + SIMPLER);
+      await focused();
+    });
+    await step(name + " prompts: / and a slug or a label finds a prompt, badged; a pick expands its whole text without sending", async () => {
+      const before = sends.length, menu = page.locator("[data-slash-menu]");
+      const type = async (text) => { await box.fill(""); await box.pressSequentially(text); await menu.waitFor(); };
+      await type("/simpler");
+      const item = menu.locator('[data-slash-item="could-be-simpler"]');
+      same(await item.locator("[data-slash-badge]").innerText(), "Prompt", "the badge");
+      await page.screenshot({ path: join(out, name + "-prompts-slash.png") });
+      await box.press("Enter");
+      await valueOf(box, SIMPLER);
+      await menu.waitFor({ state: "detached" });
+      await focused();
+      await type("so /就这");
+      await press(menu.locator('[data-slash-item="go-ahead"]'));
+      await valueOf(box, "so " + GO);
+      await focused();
+      await type("/reframe");
+      if (await menu.locator('[data-slash-item="reframe"] [data-slash-badge]').count()) throw new Error("a skill wears the Prompt badge");
+      if (sends.length !== before) throw new Error("a pick was sent");
+      await box.fill("");
+    });
+    await step(name + " prompts: unpin drops the pill at once, Edit renames, an unsaved form warns before Esc drops it, Delete asks once; another tab's prompt survives", async () => {
+      await press(opener);
+      await press(row("go-ahead").locator("[data-prompt-pin]"));
+      await row("go-ahead").locator('[data-prompt-pin][aria-pressed="false"]').waitFor();
+      await pill("go-ahead").waitFor({ state: "detached" });
+      writeFileSync(join(dir, "prompts.json"), JSON.stringify([...library(), { id: "elsewhere", label: "Elsewhere", text: "Written in another tab", pin: false, autoSend: false }]));
+      await press(row("could-be-simpler").locator("[data-prompt-edit]"));
+      await form.getByLabel("Label").fill("Simpler?");
+      await page.keyboard.press("Escape");
+      await form.getByText("Unsaved changes").waitFor();
+      await press(form.locator("[data-prompt-save]"));
+      await row("could-be-simpler").getByText("Simpler?", { exact: true }).waitFor();
+      same(library().map((p) => [p.id, p.label, p.pin]), [["could-be-simpler", "Simpler?", true], ["go-ahead", "就这么做", false], ["elsewhere", "Elsewhere", false]], "prompts.json");
+      await press(row("could-be-simpler").locator("[data-prompt-delete]"));
+      same(library().length, 3, "prompts before the second press");
+      await press(row("could-be-simpler").locator("[data-prompt-delete]"));
+      await row("could-be-simpler").waitFor({ state: "detached" });
+      await strip.waitFor({ state: "detached" });
+      await page.keyboard.press("Escape");
+      await manager.waitFor({ state: "detached" });
+      same(library().map((p) => p.id), ["go-ahead", "elsewhere"], "prompts.json");
     });
     await page.context().close();
   }

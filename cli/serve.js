@@ -8,6 +8,7 @@ import { chatHub, REPO_RE } from "./chat.js";
 import { guardedTerminals } from "./guard.js";
 import { terminalRepos, listLiveOrchestrators, readOrchFeed, sendToOrch, sendCode, renameOrch, readOrchCard, answerOrch, approveOrch, modfeedBin, ORCH_TERMINAL_RE, FEED_LIMIT, PicRegistry, attachPics, helperCommands, readPicture, saveUpload, pasteFile, typeOfPath, IMAGE_TYPES, UPLOAD_MAX } from "./orch-bridge.js";
 import { scanSkills } from "./skills.js";
+import { readPrompts, writePrompts } from "./prompts.js";
 import { runReconcileTick, autoStatus } from "./reconciler.js";
 import { outlineView, saveOutline, promoteOutlineNode, flushOutlineQueue, OUTLINE_FLUSH_MS } from "./outline.js";
 import { firstLine } from "../mods/spec01-panel/panel.js";
@@ -350,6 +351,13 @@ export function handler({ env = process.env, exec, chat, modfeedTimeoutMs, state
         const repo = url.searchParams.get("repo") ?? "";
         if (repo && !REPO_RE.test(repo)) return bad(400, "repo must match " + REPO_RE.source);
         return json({ ok: true, skills: await skillsOf(repo) }, 200, { "cache-control": "no-store" });
+      }
+      // The prompt library (cli/prompts.js), one for every workspace. POST save {prompts} replaces it whole.
+      if (req.method === "GET" && path === "/api/prompts") return json({ ok: true, prompts: readPrompts(file) }, 200, { "cache-control": "no-store" });
+      if (path === "/api/prompts/save") {
+        const { input, error } = await jsonPost(req); if (error) return error;
+        try { return json({ ok: true, prompts: writePrompts(file, input?.prompts) }, 200, { "cache-control": "no-store" }); }
+        catch (e) { return bad(e?.code === 400 ? 400 : 500, String(e?.message ?? e)); }
       }
       // Autonomous delivery as loomr auto status has it: one row per repo with an unfinished goal, or the one asked for.
       if (req.method === "GET" && path === "/api/auto/status") {

@@ -6,8 +6,9 @@ import { CopyButton } from "./copy.jsx";
 import { ChatPending } from "./work.jsx";
 import { mergeQuoteText } from "../../mods/loomr-flockbook/pure.js";
 import { ATTACH_MAX, PICS_SHOWN, attachError, bareName, chatMode, composing, imageCount, imagesLabel, orchAgent, orchKind, orchNames, orchNote, orchStale, picsOf, quietDetail, quietText, sharedKind, withPending, withoutPaths } from "./orch.js";
-import { loadSkills, uploadImage } from "./data.js";
-import { applySlashCompletion, fuzzyMatchSkills, slashToken } from "./slash.js";
+import { createPrompts, loadSkills, uploadImage } from "./data.js";
+import { appendPrompt, applySlashCompletion, expandPrompt, fuzzyMatchSkills, promptItem, slashToken } from "./slash.js";
+import { PinnedPrompts, PromptsIcon, PromptsManager } from "./prompts.jsx";
 import { answeredAt, answersFor, cardRowId, draftFor, isCardRow, isPending, permLine, pickIn, questionSummary, rowRequest, rowState } from "./leadcard.js";
 import { createScroller } from "./scroll.js";
 import { formatQuotePayload, hhmm, messageQuote, selectionQuote } from "./quote.js";
@@ -79,8 +80,11 @@ const SlashMenu = (props) => (
     <For each={props.items}>{(item, i) => (
       <button type="button" role="option" tabindex="-1" id={"slash-" + i()} data-slash-item={item.name} aria-selected={i() === props.active ? "true" : "false"}
         onClick={() => props.onPick(item)} class={cn("flex min-h-11 w-full min-w-0 cursor-pointer flex-col justify-center rounded-xl px-2.5 py-1 text-left hover:bg-fill", i() === props.active && "bg-fill")}>
-        <span class="max-w-full truncate font-mono text-[13px] font-[620] text-ink">/{item.name}</span>
-        <Show when={item.description}><span class="max-w-full truncate text-[12px] text-ink-3">{item.description}</span></Show>
+        <span class="flex max-w-full min-w-0 items-center gap-2">
+          <span class="min-w-0 truncate font-mono text-[13px] font-[620] text-ink">/{item.name}</span>
+          <Show when={item.source === "prompt"}><span data-slash-badge class="shrink-0 rounded-full px-1.5 text-[11px] leading-[16px] font-[560] text-ink-3 shadow-[inset_0_0_0_1px_var(--hair-2)]">Prompt</span></Show>
+        </span>
+        <Show when={item.description}><span class="max-w-full truncate text-[12px] text-ink-3">{item.label ? item.label + " · " : ""}{item.description.slice(0, 300)}</span></Show>
       </button>
     )}</For>
   </div>
@@ -104,7 +108,9 @@ function fitHeight(el, max) {
 // attach: pictures may go with the text (the ImagePlus button, paste, a drop through bind().addFiles); onSend(text, files).
 // anchor = {anchor, ts, selected}: the inline Quote chip; a send goes out as formatQuotePayload(anchor, text) and drops it
 // (back on a failed send); × or Esc in an empty textarea drops it too (onAnchor(null)). onSent fires as a send leaves.
-// slashRepo: "/" completes that repo's skills and commands: arrows move, Tab / Enter / tap pick, Esc closes until the text changes.
+// slashRepo: "/" completes that repo's skills and commands, and the library's `prompts` (a pick expands to the whole text): arrows
+// move, Tab / Enter / tap pick, Esc closes until the text changes. onPrompts: the toolbar button that opens the library.
+// bind().insert(text) puts a prompt after the draft.
 export function Composer(props) {
   const label = () => props.label ?? "Ask Lead", placeholder = () => props.placeholder ?? "Ask Lead…";
   const [text, setText] = createSignal(""), [atts, setAtts] = createSignal([]), [note, setNote] = createSignal("");
@@ -112,10 +118,11 @@ export function Composer(props) {
   const [cursor, setCursor] = createSignal(0), [focused, setFocused] = createSignal(false), [dismissed, setDismissed] = createSignal(false);
   const [skills, setSkills] = createSignal({ repo: null, list: [] }), [active, setActive] = createSignal(0);
   const token = createMemo(() => (props.slashRepo && !props.disabled ? slashToken(text(), cursor()) : null));
-  createEffect(() => (token() ? props.slashRepo : null), (repo) => { if (repo) loadSkills(repo).then((list) => setSkills({ repo, list }), () => {}); });
+  createEffect(() => (token() ? props.slashRepo : null), (repo) => { if (repo) loadSkills(repo).then((list) => setSkills({ repo, list }), () => setSkills((o) => (o.repo === repo ? o : { repo, list: [] }))); });
+  const promptItems = createMemo(() => (props.prompts ?? []).map(promptItem));
   const matches = createMemo(() => {
     const t = token();
-    return t && focused() && !dismissed() && skills().repo === props.slashRepo ? fuzzyMatchSkills(skills().list, t.query) : [];
+    return t && focused() && !dismissed() && skills().repo === props.slashRepo ? fuzzyMatchSkills([...promptItems(), ...skills().list], t.query) : [];
   });
   createEffect(() => token()?.query, () => { setActive(0); if (menu) menu.scrollTop = 0; });
   const current = () => Math.min(active(), matches().length - 1);
@@ -127,11 +134,18 @@ export function Composer(props) {
   const complete = (item) => {
     const t = slashToken(ta.value, ta.selectionStart);
     if (!t) return;
-    const r = applySlashCompletion(ta.value, t, item.name);
+    const r = item.source === "prompt" ? expandPrompt(ta.value, t, item.description) : applySlashCompletion(ta.value, t, item.name);
     ta.value = r.text;
     ta.focus();
     ta.setSelectionRange(r.cursor, r.cursor);
-    setText(r.text); setCursor(r.cursor);
+    setText(r.text); setCursor(r.cursor); setDismissed(true); // a text that ends in a "/word" of its own opens nothing
+  };
+  const insert = (prompt) => {
+    if (props.disabled) return;
+    const next = appendPrompt(untrack(text), prompt);
+    caret = true;
+    setText(next); setCursor(next.length); setDismissed(true);
+    ta?.focus();
   };
   // True when the open menu took the key; an IME composition keeps all of its own.
   const menuKey = (e) => {
@@ -174,7 +188,7 @@ export function Composer(props) {
     });
     setAtts((l) => [...l, ...added]);
   };
-  props.bind?.({ addFiles, focus: () => ta?.focus() });
+  props.bind?.({ addFiles, insert, focus: () => ta?.focus() });
   const remove = (id) => setAtts((l) => l.filter((a) => { if (a.id !== id) return true; a.ctl?.abort(); if (a.src) URL.revokeObjectURL(a.src); return false; }));
   const ready = () => atts().filter((a) => a.state === "ok"), uploading = () => atts().some((a) => a.state === "up");
   const canSend = () => !props.disabled && !uploading() && Boolean(text().trim() || ready().length);
@@ -194,11 +208,14 @@ export function Composer(props) {
       <div data-cbox class="min-w-0 rounded-2xl bg-fill transition-[background-color,box-shadow] duration-150 focus-within:bg-[var(--focus)] focus-within:shadow-[var(--shadow-focus)]">
         <Attachments items={atts()} onRemove={remove} />
         <Show when={props.anchor}>{(q) => <QuoteChip quote={q()} onClear={() => { props.onAnchor?.(null); ta?.focus(); }} />}</Show>
-        <div class={cn("grid min-w-0 items-end gap-1 py-2 pr-2", props.attach ? "grid-cols-[32px_minmax(0,1fr)_auto] pl-1.5" : "grid-cols-[minmax(0,1fr)_auto] pl-3")}>
+        <div class={cn("flex min-w-0 items-end gap-1 py-2 pr-2", props.attach || props.onPrompts ? "pl-1.5" : "pl-3")}>
           <Show when={props.attach}>
             <input ref={(el) => (pick = el)} type="file" accept="image/*" multiple hidden data-attach-input onChange={(e) => { addFiles(e.currentTarget.files); e.currentTarget.value = ""; }} />
             <button type="button" disabled={props.disabled} aria-label="Attach images" title="Attach images · or paste / drop them"
               onClick={() => pick?.click()} class="icon-btn size-8 rounded-full disabled:pointer-events-none disabled:opacity-40"><ImagePlus class="size-4" /></button>
+          </Show>
+          <Show when={props.onPrompts}>
+            <button type="button" data-prompts-open aria-label="Prompts" title="Prompts" aria-haspopup="dialog" onClick={() => props.onPrompts()} class={cn("icon-btn size-8 rounded-full", props.attach && "-ml-1")}><PromptsIcon class="size-4" /></button>
           </Show>
           <textarea ref={(el) => (ta = el)} rows={1} value={text()} name="text" enterkeyhint="send" aria-label={label()} placeholder={props.disabled ? "Pick a project first" : placeholder()} disabled={props.disabled}
             data-composer title="Enter to send · Shift+Enter for newline"
@@ -207,7 +224,7 @@ export function Composer(props) {
             onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
             onPaste={(e) => { if (!props.attach) return; const imgs = pickImages(e.clipboardData?.files?.length ? e.clipboardData.files : e.clipboardData?.items); if (imgs.length) { e.preventDefault(); addFiles(imgs); } }}
             onKeyDown={(e) => { if (menuKey(e)) return; if (e.key === "Escape" && props.anchor && !text()) { e.preventDefault(); props.onAnchor?.(null); return; } if (e.key === "Enter" && !e.shiftKey && !composing(e)) { e.preventDefault(); submit(); } }}
-            class="block max-h-[8.25rem] min-h-8 w-full resize-none overflow-y-hidden bg-transparent px-1.5 py-[5px] text-[14px] leading-[22px] text-ink outline-none transition-[height] duration-150 ease-out placeholder:text-ink-3 disabled:cursor-not-allowed max-lg:text-[15px] motion-reduce:transition-none" />
+            class="block max-h-[8.25rem] min-h-8 w-full min-w-0 flex-1 resize-none overflow-y-hidden bg-transparent px-1.5 py-[5px] text-[14px] leading-[22px] text-ink outline-none transition-[height] duration-150 ease-out placeholder:text-ink-3 disabled:cursor-not-allowed max-lg:text-[15px] motion-reduce:transition-none" />
           <button type="submit" disabled={!canSend()} aria-label="Send"
             class="flex size-[30px] shrink-0 cursor-pointer items-center justify-center rounded-full bg-sheet text-ink shadow-[var(--shadow-chip)] transition-[background-color,color,box-shadow,opacity] hover:bg-fill-2 disabled:cursor-default disabled:bg-transparent disabled:text-ink-4 disabled:shadow-none max-lg:size-9"><ArrowUp class="size-4" /></button>
         </div>
@@ -540,8 +557,12 @@ export function Chat(props) {
   const chat = props.chat, orch = props.orch;
   const [ask, setAsk] = createSignal(null), [box, setBox] = createSignal(null), [drag, setDrag] = createSignal(false);
   const [anchor, setAnchor] = createSignal(null), [pill, setPill] = createSignal(null);
+  const prompts = createPrompts(), [library, setLibrary] = createSignal(false);
   let section, viewEl, composer;
   const mode = createMemo(() => chatMode(orch)), herdr = () => mode() === "herdr";
+  const off = () => !chat.repo || mode() === "loading", send = (...a) => (herdr() ? orch.send(...a) : chat.send(...a));
+  // A pinned prompt goes out alone, the draft, its pictures and its quote left where they are; or it joins the draft.
+  const usePrompt = (p) => { if (!p.autoSend) return composer?.insert(p.text); scroller.toBottom(); send(p.text.trim()); };
   const orchName = createMemo(() => orchNames(orch.list));
   // What the header says once (Lead, or Session with only plain sessions); null when both are live and each capsule says its own.
   const kind = createMemo(() => (herdr() ? sharedKind(orch.list) : "Lead"));
@@ -682,7 +703,8 @@ export function Chat(props) {
       </div>
 
       <div class="shrink-0 px-3 pt-1.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] lg:px-8 lg:pb-[18px]">
-        <Composer bind={(h) => (composer = h)} slashRepo={chat.repo} attach={canAttach()} disabled={!chat.repo || mode() === "loading"} onSend={(...a) => (herdr() ? orch.send(...a) : chat.send(...a))}
+        <PinnedPrompts prompts={prompts.list} disabled={off()} onPick={usePrompt} />
+        <Composer bind={(h) => (composer = h)} slashRepo={chat.repo} prompts={prompts.list} onPrompts={() => setLibrary(true)} attach={canAttach()} disabled={off()} onSend={send}
           onSent={() => scroller.toBottom()} quote={props.quote} onQuoted={props.onQuoted} anchor={anchor()} onAnchor={setAnchor}
           label={plain() ? "Message " + title() : undefined} placeholder={herdr() ? "Message " + title() + "…" : "Ask Lead…"} />
       </div>
@@ -694,6 +716,8 @@ export function Chat(props) {
           <Quote class="size-3.5 shrink-0" />Quote
         </button>
       )}</Show>
+
+      <PromptsManager open={library()} store={prompts} onClose={() => setLibrary(false)} />
 
       <For each={box() ? [box()] : []}>{(b) => <Lightbox box={b} onClose={() => setBox(null)} />}</For>
 
