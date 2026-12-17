@@ -11,7 +11,8 @@ import { TEXTS, KNOWN_MISMATCH, WIDTHS, ROWS } from "./rowgolden.texts.mjs";
 
 // markdownHeight at WIDTHS (748, 400).
 const MARKDOWN = {
-  short: [32, 32], latin: [110, 188], latinParas: [104, 182], softBreaks: [32, 58], cjk: [84, 136], cjkReply: [160, 238],
+  // softBreaks was [32, 58]: every newline is drawn as a line break (mdblocks.js lineBreaks).
+  short: [32, 32], latin: [110, 188], latinParas: [104, 182], softBreaks: [84, 84], cjk: [84, 136], cjkReply: [160, 238],
   inlineCode: [84, 162], nestedList: [178, 178], listAfterPara: [128, 128], heading: [166, 166], quote: [58, 58],
   // table and tableInText were [128, 149] and [158, 158]: table lines are 22 px, not 21 (fix/cut-msg-table-list).
   rule: [104, 104], table: [131, 153], tableInText: [160, 160], code: [134, 134], codeLong: [76, 118],
