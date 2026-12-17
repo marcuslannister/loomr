@@ -2,8 +2,8 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-const PROJECT = [".agents/skills", ".claude/skills", ".gemini/skills"];
-const USER = [".agents/skills", ".claude/skills", ".gemini/config/skills", ".gemini/antigravity-cli/skills", ".gemini/antigravity-cli/builtin/skills"];
+const PROJECT = [".agents/skills", ".claude/skills", ".gemini/skills", ".pi/skills"];
+const USER = [".agents/skills", ".claude/skills", ".gemini/config/skills", ".gemini/antigravity-cli/skills", ".gemini/antigravity-cli/builtin/skills", ".pi/agent/skills"];
 const one = (s, n = 120) => { const t = String(s ?? "").replace(/\s+/g, " ").trim(); return t.length > n ? t.slice(0, n - 1) + "…" : t; };
 const unquote = (v) => /^(["']).*\1$/s.test(v) ? v.slice(1, -1).replace(/\\(["\\])/g, "$1") : v;
 

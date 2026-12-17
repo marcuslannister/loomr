@@ -6,7 +6,7 @@ import { run } from "../cli/feed.js";
 import { nudgeIdle, nudgeText, serve, DAY_MS } from "../cli/serve.js";
 import { customNames, nameTerminal, setRole, markerOf } from "../cli/guard.js";
 import { AGENTS as LAUNCH_AGENTS } from "../cli/launch.js";
-import { AGY_SETTINGS, ORCH_AGENTS, ORCH_ROLE, orchPlan } from "../cli/orch.js";
+import { AGY_SETTINGS, ORCH_AGENTS, ORCH_ROLE, guardKey, orchPlan } from "../cli/orch.js";
 
 const HOUR = 3600e3, BASE = Date.parse("2026-12-01T12:00:00Z");
 const tmp = () => mkdtempSync(join(tmpdir(), "orch-idle-"));
@@ -92,18 +92,17 @@ test("lead --agent claude --print-cmd inside an hc terminal keys the guard on th
   expect(plan.args.slice(0, 4)).toEqual(["--disallowedTools", "Edit,Write,NotebookEdit", "--model", "opus"]);
 });
 
-test("lead --agent pi --print-cmd: pi is a first-class lead, prompt as its one positional, --model passed through", async () => {
+test("lead --agent pi --print-cmd: edit and write off, role + L0 brief in the system prompt, its own session id outside a terminal", async () => {
   const bare = JSON.parse((await lead(["--agent", "pi", "--print-cmd"])).r.out);
-  expect(bare).toMatchObject({ agent: "pi", cmd: "pi", repo: "alpha", guard: null });
-  expect(bare.args).toHaveLength(1);
-  expect(bare.args[0]).toContain("Loomr lead for repo alpha");
-  expect(bare.args[0]).toContain("L0 brief · alpha");
-  expect(bare.args).not.toContain("--disallowedTools");
+  expect(bare).toMatchObject({ agent: "pi", cmd: "pi", repo: "alpha", guard: { terminal: null } });
+  expect(bare.guard.session).toMatch(/^[0-9a-f-]{36}$/);
+  // no positional message: Pi opens its prompt and waits for the user
+  expect(bare.args).toEqual(["--exclude-tools", "edit,write", "--session-id", bare.guard.session, "--append-system-prompt", expect.stringContaining("Loomr lead for repo alpha")]);
+  expect(bare.args.at(-1)).toContain("L0 brief · alpha");
   const { r } = await lead(["--agent", "pi", "--model", "sonnet", "--print-cmd"], { HC_TERMINAL_ID: "t42" });
   const plan = JSON.parse(r.out);
   expect(plan).toMatchObject({ agent: "pi", cmd: "pi", guard: { session: "t42", terminal: "t42" } });
-  expect(plan.args.slice(0, 2)).toEqual(["--model", "sonnet"]);
-  expect(plan.args).toHaveLength(3);
+  expect(plan.args).toEqual(["--exclude-tools", "edit,write", "--model", "sonnet", "--append-system-prompt", expect.stringContaining("L0 brief · alpha")]);
   expect(JSON.parse((await lead(["--print-cmd"], { LOOMR_LEAD_AGENT: "pi" })).r.out).agent).toBe("pi");
 });
 
@@ -130,10 +129,17 @@ test("lead --agent codex --print-cmd: role + L0 brief as the prompt, --model as 
   expect(plan.args[5]).toContain("L0 brief · alpha");
 });
 
-test("dispatch --launch --agent pi: launch AGENTS builds pi [--model m] <prompt>", () => {
-  expect(LAUNCH_AGENTS.pi("opus", "go")).toEqual(["pi", "--model", "opus", "go"]);
-  expect(LAUNCH_AGENTS.pi(null, "go")).toEqual(["pi", "go"]);
-  expect(ORCH_AGENTS.pi({ model: null, prompt: "p" })).toEqual(["pi", "p"]);
+test("pi argv: a worker trusts its worktree for the run, a lead loses edit and write", () => {
+  expect(LAUNCH_AGENTS.pi("opus", "go")).toEqual(["pi", "--model", "opus", "--approve", "go"]);
+  expect(LAUNCH_AGENTS.pi(null, "go")).toEqual(["pi", "--approve", "go"]);
+  expect(ORCH_AGENTS.pi({ model: null, prompt: "p", session: null })).toEqual(["pi", "--exclude-tools", "edit,write", "--append-system-prompt", "p"]);
+  expect(ORCH_AGENTS.pi({ model: "m", prompt: "p", session: "S" })).toEqual(["pi", "--exclude-tools", "edit,write", "--model", "m", "--session-id", "S", "--append-system-prompt", "p"]);
+});
+
+test("guardKey: the terminal keys the guard; outside one claude and pi get their own session, agy and codex none", () => {
+  for (const agent of ["claude", "pi"]) expect(guardKey(agent, {}, () => "U")).toEqual({ session: "U", terminal: null, own: true });
+  for (const agent of ["agy", "codex"]) expect(guardKey(agent, {}, () => "U")).toBeNull();
+  for (const env of [{ HC_TERMINAL_ID: "t42" }, { REX_BLOCK: "t42" }]) expect(guardKey("pi", env)).toEqual({ session: "t42", terminal: "t42", own: false });
 });
 
 test("lead --agent agy --model gemini-4-neon-xhigh --print-cmd builds a clean agy -i", async () => {

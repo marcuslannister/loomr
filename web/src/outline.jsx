@@ -201,7 +201,7 @@ export function Outline(props) {
   createEffect(() => s.repo(), () => { setSendAt(null); setEditing(null); });
   const sendRepos = () => (s.repo() && !props.repos.some((r) => r.value === s.repo()) ? [{ value: s.repo(), label: props.label(s.repo()) }, ...props.repos] : props.repos);
   // How much of the Outline's bottom the soft keyboard covers: padded away, so the toolbar and the line stay above it.
-  const [covered, setCovered] = createSignal(0);
+  const [covered, setCovered] = createSignal(false);
   const byId = createMemo(() => new Map((props.threads ?? []).map((t) => [t.thread, t])));
   const tree = () => s.tree() ?? [];
   const hoisted = createMemo(() => {
@@ -372,18 +372,18 @@ export function Outline(props) {
     ["Focus", Target, (id) => hoistTo(id)], // last: the one that scrolls off a very narrow screen
   ];
 
-  // The soft keyboard shrinks the visual viewport, not the layout: follow it while a line is being written.
+  // The app shell shrinks to what the soft keyboard leaves: keep the line being written in view.
   createEffect(() => phone() && Boolean(editing()), (on) => {
     const vv = window.visualViewport;
     if (!on || !vv) return;
     const track = () => {
-      setCovered(Math.max(0, Math.round(root.getBoundingClientRect().bottom - vv.offsetTop - vv.height)));
+      setCovered(window.innerHeight - vv.height > 1); // under a keyboard there is no home indicator to clear
       requestAnimationFrame(() => { if (root.contains(document.activeElement)) document.activeElement.closest("[data-node],[data-hoist-title]")?.scrollIntoView({ block: "nearest" }); });
     };
     vv.addEventListener("resize", track);
     vv.addEventListener("scroll", track);
     track();
-    return () => { vv.removeEventListener("resize", track); vv.removeEventListener("scroll", track); setCovered(0); };
+    return () => { vv.removeEventListener("resize", track); vv.removeEventListener("scroll", track); setCovered(false); };
   });
 
   // The keyboard's way in: the end of the last line (or of the hoisted line's last child).
@@ -409,7 +409,7 @@ export function Outline(props) {
   const center = () => props.mode === "center";
 
   return (
-    <section ref={(el) => (root = el)} aria-label="Outline" data-outline={props.mode} class="flex min-h-0 min-w-0 flex-1 flex-col" style={{ "padding-bottom": covered() + "px" }}>
+    <section ref={(el) => (root = el)} aria-label="Outline" data-outline={props.mode} class="flex min-h-0 min-w-0 flex-1 flex-col">
       <div class={cn("flex min-w-0 shrink-0 items-center gap-1.5", props.mode === "rail" ? "h-10 px-3" : "h-13 px-3 lg:px-4")}>
         <Show when={phone()} fallback={props.lead}>
           <button type="button" data-outline-back onClick={() => props.onClose()} aria-label="Back" class="ghost -ml-1 h-10 text-[13px]"><ArrowLeft />Back</button>

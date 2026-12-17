@@ -504,7 +504,7 @@ const USAGE = [
   "loomr ls [--repo <r>] [--filter current|open|ready|stale|blocked|live|all] [--ready|--stale|--all] [--json]",
   "loomr show <thread> [--since <id>] [--full] [--json] | body <event_id> | search <query> [--repo <r>] [--limit N] [--all] [--json]",
   "loomr brief [--repo <r>] [--json]",
-  "loomr lead [--dir <path>] [--agent agy|claude|codex|pi] [--model <m>] [--repo <r>] [--print-cmd] [--force] [--name <label>]   start the repo's lead here (agent and model: see loomr config; --name: what the web and Herdr call it, at most 32 characters): L0 brief warm-start, guard on; claude and agy also deny file edits, codex by its hook; refused while the repo has another live lead, unless --force",
+  "loomr lead [--dir <path>] [--agent agy|claude|codex|pi] [--model <m>] [--repo <r>] [--print-cmd] [--force] [--name <label>]   start the repo's lead here (agent and model: see loomr config; --name: what the web and Herdr call it, at most 32 characters): L0 brief warm-start, guard on; claude, agy and pi also deny file edits, codex by its hook; refused while the repo has another live lead, unless --force",
   "loomr lead rename <terminal> --name <label>   name a live lead, --name \"\" for its default again",
   "loomr config [--json] | config set lead.agent|lead.model|worker.agent|worker.model|decision.provider|decision.light_model|decision.heavy_model <value>   show which agent and model the lead and the workers get and where each comes from, or save one (\"\" clears it). Order: --agent/--model, env, config file, first agent CLI on PATH (lead: agy, claude, codex, pi; worker: claude, codex, agy, pi); another vendor's model is refused, except on pi. Optional decision model (off by default, needs its API key): with both tiers set, post|dispatch --launch without --model asks it light or heavy and takes that tier's model; any failure keeps the usual model",
   "loomr post --repo <r> --title <t> [--thread <id>] [--parent <t>] [--needs <a,b>] [--body <t>|-] [--auto] [--tier L0|L1|L2] [--owns <p1,p2,...>] [--launch --model <m> ...]   --auto hands the goal to loomr auto: tier L0 (one worker) unless --tier says L1 (several models race, the first proven branch wins) or L2 (never launched, waits for your approval). --owns (or an \"OWNS:\" bullet list in the body) names the only paths its branch may change: dir/, an exact path, or a glob with *",
@@ -517,7 +517,7 @@ const USAGE = [
   "loomr withdraw|supersede|reparent <t> [--by <t>|--parent <t>|none] [<reason>|-] | retire [<t>|--all] [--dry-run] [--force] | prune [--repo <r>] [--older-than 48h] [--dry-run]",
   "loomr decide --input <text>|- (--q <question> [--choice <a,b,...>|--score <low,...,high>] ... | --questions-json <json>|-) [--json]   ask the optional decision model closed questions; with none configured, or on any failure, it prints a fallback (exit 0, --json: {ok: false, fallback: true, reason}) and you decide yourself",
   "loomr outline [read] [--repo <r>] [--json] | outline add <text>|- [--repo <r>] [--queue] [--json]   one outline per workspace, <feed dir>/outlines/<repo>.md (--repo defaults to the current git repo, a worktree's own repo, else the cwd's name); add appends a draft line, --queue marks it for the idle pull: serve hands it to the repo's lead once the repo has no BLOCKED thread, no working worker and an idle lead. Only that delivery strikes a line through (sent)",
-  "loomr send <terminal> [--runtime auto|hc|rex] [--raw] <text>|- | serve [--host 127.0.0.1] [--port 4200] | guard [on|off|status|install|uninstall [--dry-run]|check [--agent agy|codex]|stop|brief]",
+  "loomr send <terminal> [--runtime auto|hc|rex] [--raw] <text>|- | serve [--host 127.0.0.1] [--port 4200] | guard [on|off|status|install|uninstall [--dry-run]|check [--agent agy|codex|pi]|stop|brief]",
   "env: FEED_FILE, FEED_AUTHOR, FEED_TERMINAL, FEED_LIVE, REX_BIN, LOOM_NO_NOTIFY=1, LOOMR_LEAD_AGENT, LOOMR_LEAD_MODEL, LOOMR_WORKER_AGENT, LOOMR_WORKER_MODEL, LOOMR_CONFIG (config file, ~/.config/loomr/config.json), LOOMR_DECISION_PROVIDER (gemini-decision-2|off), GEMINI_API_KEY, GEMINI_BASE_URL",
 ].join("\n");
 
@@ -595,7 +595,9 @@ export async function liveTerminals(snapshots, env, exec) {
 let guardMod;
 async function runGuard(rest, { env, stdin, now, exec }) {
   const file = env.FEED_FILE || DEFAULT_FILE, home = env.HOME ?? "";
-  if (((!rest.length && !env.HC_TERMINAL_ID) || rest[0] === "--agent" || (rest.length === 1 && (rest[0] === "stop" || rest[0] === "brief"))) && !existsSync(dirname(file) + "/orchestrators")) return { code: 0, out: "" };
+  // With no lead anywhere only the envelope gate is left: Claude's and Pi's, inside an hc terminal.
+  const envelope = env.HC_TERMINAL_ID && (!rest.length || rest[1] === "pi");
+  if ((((!rest.length || rest[0] === "--agent") && !envelope) || (rest.length === 1 && (rest[0] === "stop" || rest[0] === "brief"))) && !existsSync(dirname(file) + "/orchestrators")) return { code: 0, out: "" };
   guardMod ??= await import("./guard.js");
   const parsed = rest.length ? parseArgv(rest) : { values: {}, positionals: [] };
   if (parsed.values.help) return { code: 0, out: USAGE + "\n" };
@@ -620,21 +622,25 @@ async function runGuard(rest, { env, stdin, now, exec }) {
   }
   if (sub === "install" || sub === "uninstall") {
     const settings = v.settings ?? home + "/.claude/settings.json", bin = home + "/.local/bin/loomr", dry = Boolean(v["dry-run"]), bad = [];
-    // --settings names one Claude file; without it AGY's and Codex's hooks go along. A file that does not parse is left
-    // alone and reported after the others are done.
+    // --settings names one Claude file; without it AGY's and Codex's hooks and Pi's extension go along. A file that does
+    // not parse, or an extension loomr did not write, is left alone and reported after the others are done.
     let out = "";
+    const did = (fresh, what, path) => (fresh ? (dry ? "would  install " : "installed ") : "ok     ") + what + " loomr guard in " + path + "\n";
     for (const { agent, path } of [{ agent: "claude", path: settings }, ...(v.settings ? [] : guardMod.agentHookFiles(home, env))]) {
       try {
-        if (sub === "uninstall") {
+        if (agent === "pi") {
+          if (sub === "install") out += did(guardMod.installPi(path, bin, { dryRun: dry }), "Pi extension", path);
+          else out += guardMod.uninstallPi(path, { dryRun: dry }) ? (dry ? "would  remove " : "remove ") + path + "\n" : "ok     no loomr guard extension at " + path + "\n";
+        } else if (sub === "uninstall") {
           const removed = guardMod.uninstall(path, { dryRun: dry, ...(agent === "claude" ? {} : { key: guardMod.AGENT_HOOKS[agent].key, drop: true }) });
           out += removed.map((r) => (dry ? "would  unhook " : "unhook ") + r + " in " + path + "\n").join("") || "ok     no loomr guard hook in " + path + "\n";
-        } else if (agent === "claude") out += (guardMod.install(path, bin) ? "installed " : "ok     ") + "PreToolUse+Stop+SessionStart loomr guard in " + path + "\n";
+        } else if (agent === "claude") out += did(guardMod.install(path, bin, { dryRun: dry }), "PreToolUse+Stop+SessionStart", path);
         else {
-          const fresh = guardMod.installAgent(path, bin, agent);
-          out += (fresh ? "installed " : "ok     ") + "PreToolUse loomr guard in " + path + "\n";
-          if (fresh && agent === "codex") out += "note   Codex runs a new hook only after you trust it: start codex once and accept the review, or open /hooks\n";
+          const fresh = guardMod.installAgent(path, bin, agent, { dryRun: dry });
+          out += did(fresh, "PreToolUse", path);
+          if (fresh && !dry && agent === "codex") out += "note   Codex runs a new hook only after you trust it: start codex once and accept the review, or open /hooks\n";
         }
-      } catch (e) { bad.push("refuse: " + path + " is not valid JSON, left untouched (" + e.message + ")"); }
+      } catch (e) { bad.push("refuse: " + path + (agent === "pi" ? " is not loomr's" : " is not valid JSON") + ", left untouched (" + e.message + ")"); }
     }
     if (bad.length) throw new Exit(1, out + bad.join("\n"));
     return { code: 0, out };

@@ -16,15 +16,16 @@ export const ORCH_AGENTS = {
   // the edits, and the role sits in developer_instructions, which compaction keeps. A JSON string is a TOML one.
   // --no-daemon: in the shared background server the hook could not tell this terminal from another.
   codex: ({ model, prompt, role }) => ["codex", "--no-daemon", "-c", "developer_instructions=" + JSON.stringify(role), ...(model ? ["-m", model] : []), prompt],
-  pi: ({ model, prompt }) => ["pi", ...(model ? ["--model", model] : []), prompt],
+  // Pi waits for the user when it gets no positional message, so role and brief sit in the system prompt, as with claude.
+  pi: ({ model, prompt, session }) => ["pi", "--exclude-tools", "edit,write", ...(model ? ["--model", model] : []), ...(session ? ["--session-id", session] : []), "--append-system-prompt", prompt],
 };
 
 // Guard key: the terminal the lead runs in (hc or rex, which Herdr pins by the marker's terminal);
-// outside a terminal claude gets a fresh --session-id to key the marker; agy and codex take no id, so nothing arms their hook there.
+// outside a terminal claude and pi get a fresh --session-id to key the marker; agy and codex take no id, so nothing arms their hook there.
 export function guardKey(agent, env, uuid = () => crypto.randomUUID()) {
   const terminal = env.HC_TERMINAL_ID || env.REX_BLOCK || null;
   if (terminal) return { session: terminal, terminal, own: false };
-  return agent === "claude" ? { session: uuid(), terminal: null, own: true } : null;
+  return agent === "claude" || agent === "pi" ? { session: uuid(), terminal: null, own: true } : null;
 }
 
 // The user's own developer_instructions: -c replaces the key, so the role is put after them.

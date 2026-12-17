@@ -35,6 +35,19 @@ test("loomr skills --json: every dir, frontmatter forms, project-first dedupe, s
   expect(frontmatter("no frontmatter")).toEqual({});
 });
 
+test("loomr skills: Pi's project and user dirs are read last, so a name that another dir has is listed once and keeps its text", async () => {
+  const home = mkdtempSync(join(tmpdir(), "sk-")), cwd = mkdtempSync(join(tmpdir(), "skp-"));
+  const at = (root, name, description) => skill(root, name, "---\nname: " + name + "\ndescription: " + description + "\n---\n");
+  at(join(cwd, ".pi/skills"), "pi-local", "project pi");
+  at(join(home, ".pi/agent/skills"), "pi-user", "user pi");
+  for (const [root, d] of [[join(home, ".pi/agent/skills"), "user pi"], [join(cwd, ".pi/skills"), "project pi"], [join(home, ".claude/skills"), "user claude"]]) at(root, "both", d);
+  at(join(home, ".pi/agent/skills"), "shared", "user pi");
+  at(join(home, ".agents/skills"), "shared", "user agents");
+  const list = async (dir) => (await skills(home, dir)).skills.map((s) => [s.name, s.description]);
+  expect(await list(cwd)).toEqual([["both", "project pi"], ["pi-local", "project pi"], ["pi-user", "user pi"], ["shared", "user agents"]]);
+  expect(await list()).toEqual([["both", "user claude"], ["pi-user", "user pi"], ["shared", "user agents"]]);
+});
+
 test("loomr skills: missing dirs are ignored", async () => {
   expect((await skills(mkdtempSync(join(tmpdir(), "sk-")))).skills).toEqual([]);
 });

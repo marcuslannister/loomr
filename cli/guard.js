@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, writeFileSync, rmSync, readFileSync, renameSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { dirname, extname, resolve } from "node:path";
+import { dirname, extname, join, resolve } from "node:path";
 
 export const HOOK_MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash";
 export const BRIEF_MATCHER = "compact|clear";
@@ -163,7 +163,8 @@ export function bareHcSend(command) {
 const patchTargets = (patch) => [...patch.matchAll(/^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+?)\s*$/gm)].map((m) => m[1]);
 const shellTargets = (command) => [...bashTargets(command), ...(command.includes("*** Begin Patch") && shellCommands(command).some((w) => w[0] === "apply_patch") ? patchTargets(command) : [])];
 
-// Claude's tools, then AGY's (edit_file, write_file, run_command) and Codex's (apply_patch; its shell is also Bash).
+// Claude's tools, then AGY's (edit_file, write_file, run_command), Codex's (apply_patch; its shell is also Bash) and Pi's
+// (edit, write, bash; Pi drops a leading @ from a path).
 function targets(tool, ti) {
   const str = (x) => (typeof x === "string" && x ? [x] : []);
   switch (tool) {
@@ -173,6 +174,8 @@ function targets(tool, ti) {
     case "apply_patch": return str(ti.command).flatMap(patchTargets);
     case "Bash": return str(ti.command).flatMap(shellTargets);
     case "run_command": return str(ti.CommandLine).flatMap(shellTargets);
+    case "edit": case "write": return str(ti.path).map((p) => p.replace(/^@/, ""));
+    case "bash": return str(ti.command).flatMap(shellTargets);
     default: return [];
   }
 }
@@ -197,7 +200,7 @@ export function envelopeVerdict(text, env = {}) {
   if (!env.HC_TERMINAL_ID || !/\bhc\b[\s\S]*\bsend\b/.test(text)) return null;
   let input;
   try { input = JSON.parse(text); } catch { return null; }
-  const cmd = input?.tool_name === "Bash" ? input.tool_input?.command : null;
+  const cmd = ["Bash", "bash"].includes(input?.tool_name) ? input.tool_input?.command : null;
   return typeof cmd === "string" && bareHcSend(cmd) ? ENVELOPE_REASON : null;
 }
 
@@ -217,8 +220,8 @@ export function inCodexServer(pid = process.ppid) {
 }
 
 // `loomr guard` as any CLI's PreToolUse hook: null lets the call through, else {reason, agy}. AGY names the call in
-// `toolCall` and is refused by JSON on stdout (it ignores a non-zero exit); Claude and Codex by exit 2. For AGY and Codex
-// only an armed lead is ever refused, its subagents included: the envelope gate stays with Claude.
+// `toolCall` and is refused by JSON on stdout (it ignores a non-zero exit); the others by exit 2. Claude and Pi get the
+// envelope gate and the armed lead's edit gate; for AGY and Codex only an armed lead is ever refused, its subagents included.
 export function preToolUse(text, feedFile, home, env = {}, agent = null, shared = inCodexServer) {
   let input = null;
   try { input = JSON.parse(text); } catch {}
@@ -286,16 +289,18 @@ function readHooks(path) {
   return { text, json };
 }
 const isObject = (x) => Boolean(x) && typeof x === "object" && !Array.isArray(x);
-// Writes through a symlink, keeps the file's mode and its missing final newline; false when nothing would change.
-function writeHooks(path, { text, json }) {
-  const next = JSON.stringify(json, null, 2) + (text === null || text.endsWith("\n") ? "\n" : "");
+// Replaces a file's `text` (null: no file yet) with `next`, through a symlink and keeping its mode; false when nothing would change.
+function replaceFile(path, text, next, dryRun) {
   if (next === text) return false;
+  if (dryRun) return true;
   mkdirSync(dirname(path), { recursive: true });
   const real = text === null ? path : realpathSync(path), tmp = real + ".loomr.tmp";
   writeFileSync(tmp, next, text === null ? {} : { mode: statSync(real).mode & 0o777 });
   renameSync(tmp, real);
   return true;
 }
+// Keeps a missing final newline.
+const writeHooks = (path, { text, json }, dryRun = false) => replaceFile(path, text, JSON.stringify(json, null, 2) + (text === null || text.endsWith("\n") ? "\n" : ""), dryRun);
 
 // The exact inverse of install and installAgent: drops only the hooks whose command ends in "loomr guard", "loomr guard
 // stop", "loomr guard brief" or "loomr guard --agent agy|codex", then the entries and events that held nothing else (and
@@ -329,7 +334,7 @@ export function uninstall(settingsPath, { dryRun = false, key = "hooks", drop = 
   return removed;
 }
 
-export function install(settingsPath, bin) {
+export function install(settingsPath, bin, { dryRun = false } = {}) {
   const doc = readHooks(settingsPath), settings = doc.json;
   settings.hooks ??= {};
   for (const [event, sub, extra, timeout] of [["PreToolUse", "guard", { matcher: HOOK_MATCHER }, 5], ["Stop", "guard stop", {}, 5], ["SessionStart", "guard brief", { matcher: BRIEF_MATCHER }, 10]]) {
@@ -338,12 +343,12 @@ export function install(settingsPath, bin) {
     kept.push({ ...extra, hooks: [{ type: "command", command: bin + " " + sub, timeout }] });
     settings.hooks[event] = kept;
   }
-  return writeHooks(settingsPath, doc);
+  return writeHooks(settingsPath, doc, dryRun);
 }
 
 // The AGY or Codex PreToolUse hook. An older loomr entry is rewritten where it stands and a new one goes last: Codex
 // keeps its trust in a hook by position, so moving an entry would switch off the user's own hooks.
-export function installAgent(path, bin, agent) {
+export function installAgent(path, bin, agent, { dryRun = false } = {}) {
   const doc = readHooks(path), { key, matcher } = AGENT_HOOKS[agent];
   const hooks = (doc.json[key] ??= {}), list = isObject(hooks) ? (hooks.PreToolUse ??= []) : null;
   if (!Array.isArray(list)) throw new Error("unexpected " + key);
@@ -354,14 +359,91 @@ export function installAgent(path, bin, agent) {
     if (mine.hooks.every(isOurs)) mine.matcher = matcher;
     mine.hooks = mine.hooks.map((h) => (isOurs(h) ? handler : h));
   }
-  return writeHooks(path, doc);
+  return writeHooks(path, doc, dryRun);
 }
 
-// Where each CLI on this machine reads its user hooks; a CLI that has never run here has no entry.
+// Pi has no hooks file: an extension, checked against pi 1.10.0, runs the same three hooks. Its first line is the owner mark.
+const PI_MARK = "// loomr-guard: managed by Loomr.";
+export const piExtension = (bin) => PI_MARK + String.raw` "loomr guard install" overwrites this file, "loomr guard uninstall" removes it.
+import { spawn } from "node:child_process";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+const LOOMR = ${JSON.stringify(bin)};
+const GUARDED = new Set(["edit", "write", "bash"]);
+
+type Result = { code: number | null; stdout: string; stderr: string };
+
+// Runs one loomr guard hook with its input on stdin. Only exit 2 refuses: a missing or slow loomr never stops Pi.
+function guard(args: string[], input: object, timeout: number): Promise<Result> {
+  return new Promise((done) => {
+    const r: Result = { code: null, stdout: "", stderr: "" };
+    const p = spawn(LOOMR, ["guard", ...args], { stdio: ["pipe", "pipe", "pipe"], timeout });
+    p.stdout.setEncoding("utf8").on("data", (s: string) => { r.stdout += s; });
+    p.stderr.setEncoding("utf8").on("data", (s: string) => { r.stderr += s; });
+    p.stdin.on("error", () => {});
+    p.on("error", () => done(r));
+    p.on("close", (code) => done({ ...r, code }));
+    p.stdin.end(JSON.stringify(input));
+  });
+}
+const session = (ctx: ExtensionContext) => ({ session_id: ctx.sessionManager.getSessionId(), cwd: ctx.cwd });
+
+export default function (pi: ExtensionAPI) {
+  let continued = false; // the Stop guard already sent this run on once
+  let reload: "compact" | "clear" | null = null; // the context was lost: the next run loads a new brief
+  let brief = "";
+
+  pi.on("tool_call", async (event, ctx) => {
+    if (!GUARDED.has(event.toolName)) return;
+    const r = await guard(["--agent", "pi"], { ...session(ctx), tool_name: event.toolName, tool_input: event.input }, 5000);
+    if (r.code === 2) return { block: true, reason: r.stderr.trim() };
+  });
+
+  pi.on("agent_before_settle", async (event, ctx) => {
+    if (event.continue || event.outcome !== "completed") return;
+    const last = event.context.contextMessages.filter((m) => m.role === "assistant").at(-1);
+    const text = (last?.content ?? []).flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
+    const r = await guard(["stop"], { ...session(ctx), stop_hook_active: continued, last_assistant_message: text }, 5000);
+    continued = r.code === 2;
+    if (!continued) return;
+    return { entries: [...event.entries, { type: "custom_message", customType: "loomr-stop-guard", content: r.stderr.trim(), display: false }], continue: true };
+  });
+
+  pi.on("session_compact", () => { reload = "compact"; });
+  pi.on("session_start", (event) => { if (event.reason === "new") reload = "clear"; });
+
+  // Pi builds the system prompt anew for each run, so the brief goes on every one until the next reload.
+  pi.on("before_agent_start", async (event, ctx) => {
+    continued = false;
+    if (reload) {
+      const r = await guard(["brief"], { ...session(ctx), source: reload }, 10000);
+      reload = null;
+      brief = r.code === 0 && r.stdout ? JSON.parse(r.stdout).hookSpecificOutput.additionalContext : "";
+    }
+    if (brief) return { systemPrompt: event.systemPrompt + "\n\n" + brief };
+  });
+}
+`;
+// The extension's text; null when there is none. A file without the mark is the user's own.
+const readPi = (path) => { try { return readFileSync(path, "utf8"); } catch (err) { if (err.code !== "ENOENT") throw err; return null; } };
+export function installPi(path, bin, { dryRun = false } = {}) {
+  const text = readPi(path);
+  if (text !== null && !text.startsWith(PI_MARK)) throw new Error("no loomr mark");
+  return replaceFile(path, text, piExtension(bin), dryRun);
+}
+export function uninstallPi(path, { dryRun = false } = {}) {
+  if (!readPi(path)?.startsWith(PI_MARK)) return false;
+  if (!dryRun) rmSync(path);
+  return true;
+}
+
+// Where each CLI on this machine reads its user hooks (Pi: its extension); a CLI that has never run here has no entry.
 export function agentHookFiles(home, env = {}) {
   const codex = env.CODEX_HOME || home + "/.codex", gemini = home + "/.gemini";
+  const pi = (env.PI_CODING_AGENT_DIR || "~/.pi/agent").replace(/^~(?=\/|$)/, () => home);
   return [
     ...([gemini + "/config", gemini + "/antigravity-cli"].some((d) => existsSync(d)) ? [{ agent: "agy", path: gemini + "/config/hooks.json" }] : []),
     ...(existsSync(codex) ? [{ agent: "codex", path: codex + "/hooks.json" }] : []),
+    ...(existsSync(pi) ? [{ agent: "pi", path: join(pi, "extensions/loomr-guard.ts") }] : []),
   ];
 }

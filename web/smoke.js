@@ -2139,6 +2139,28 @@ scenes.phone = async () => {
     await phone.getByText(/Delivered → WEB-GPU/).waitFor();
     await phone.getByText("No pending decisions").waitFor();
   });
+  await step("phone 390px: the app shell tracks the visual viewport under a keyboard, and a blur undoes Safari's page scroll so the top bar is back", async () => {
+    await phone.getByRole("tab", { name: /Chat/ }).click();
+    await phone.getByLabel("Ask Lead").focus();
+    same(await phone.getByLabel("Ask Lead").evaluate((el) => getComputedStyle(el).fontSize), "16px", "the composer's size: under 16px iOS zooms in");
+    const keyboard = (box) => phone.evaluate((box) => {
+      const vv = window.visualViewport;
+      for (const k of ["height", "offsetTop"]) if (box) Object.defineProperty(vv, k, { configurable: true, get: () => box[k] }); else delete vv[k];
+      vv.dispatchEvent(new Event("resize"));
+    }, box);
+    const shell = () => phone.locator("[data-shell]").evaluate((el) => { const r = el.getBoundingClientRect(); return [Math.round(r.top), Math.round(r.height)]; });
+    await keyboard({ height: 500, offsetTop: 120 });
+    same(await shell(), [120, 500], "the shell under a keyboard");
+    // What Safari does to the page under a keyboard: a layout scroll nobody asked for.
+    same(await phone.evaluate(() => { document.documentElement.insertAdjacentHTML("beforeend", '<div id="spacer" style="height:2000px"></div>'); window.scrollTo(0, 120); return window.scrollY; }), 120, "the page scrolled");
+    await phone.evaluate(() => document.activeElement.blur());
+    await phone.waitForFunction(() => window.scrollY === 0);
+    await keyboard(null);
+    same(await shell(), [0, 844], "the shell after the keyboard");
+    const top = await phone.getByRole("tablist").first().evaluate((el) => el.getBoundingClientRect().top);
+    if (top < 0) throw new Error("the top bar is off screen: " + top);
+    await phone.evaluate(() => document.getElementById("spacer").remove());
+  });
   await step("phone Chat & Threads tabs fit cleanly with zero overflow", async () => {
     await phone.getByRole("tab", { name: /Threads/ }).click();
     await phone.locator('[data-stream-card="WEB-HIST"]').waitFor();

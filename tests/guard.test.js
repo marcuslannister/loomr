@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run } from "../cli/feed.js";
-import { hook, verdict, bashTargets, bareHcSend, install, asksHuman, isOrchestrator, preToolUse, installAgent, uninstall, AGENT_HOOKS, customNames, guardedTerminals, markerOf, nameTerminal, HOOK_MATCHER, BRIEF_MATCHER } from "../cli/guard.js";
+import { installPi, hook, verdict, bashTargets, bareHcSend, install, asksHuman, isOrchestrator, preToolUse, installAgent, uninstall, AGENT_HOOKS, customNames, guardedTerminals, markerOf, nameTerminal, HOOK_MATCHER, BRIEF_MATCHER } from "../cli/guard.js";
 
 const box = () => {
   const home = mkdtempSync(join(tmpdir(), "guard-home-"));
@@ -444,3 +444,135 @@ test("guard install: no file is made for a CLI that is not here, a file loomr ma
   }
   expect(uninstall(ag.replace("hooks", "none"), { key: "loomr-guard", drop: true })).toEqual([]);
 });
+
+const pi = (b, tool_name, tool_input, extra = {}) => JSON.stringify({ session_id: "P1", cwd: b.repo, tool_name, tool_input, ...extra });
+const piEdits = (b) => [["edit", { path: "cli/a.js", edits: [{ oldText: "a", newText: "b" }] }], ["edit", { path: "@" + join(b.repo, "cli/a.js"), edits: [] }], ["write", { path: join(b.repo, "src/x.ts"), content: "x" }], ...writes.map((command) => ["bash", { command }])];
+
+test("Pi: an armed lead's edit, write and bash writes to repo code exit 2; reads, duties and files outside a repo pass, and so does everybody else", async () => {
+  const b = box(), at = { HC_TERMINAL_ID: "t42" };
+  const check = (input, env = at, args = ["guard", "--agent", "pi"]) => cli(b, args, input, env);
+  for (const [n, ti] of piEdits(b)) expect(await check(pi(b, n, ti))).toEqual({ code: 0, out: "", err: "" });
+  await cli(b, ["guard", "on"], "", at);
+  for (const [n, ti] of piEdits(b)) for (const c of CHECKS) {
+    const r = await check(pi(b, n, ti, { cwd: ti.path?.startsWith("@") ? b.home : b.repo }), at, c.at(-1) === "--agent" ? [...c, "pi"] : c);
+    expect([n, ti, r.code, r.out]).toEqual([n, ti, 2, ""]);
+    expect(r.err).toContain("loomr post");
+  }
+  const ok = [...duties.map((command) => ["bash", { command }]), ["read", { path: "cli/a.js" }], ["write", { path: "PLAN.md" }], ["write", { path: "/tmp/elsewhere/a.js" }], ["write", { path: "~/scratch/tool.py" }], ["edit", {}]];
+  for (const [n, ti] of ok) expect([ti, await check(pi(b, n, ti))]).toEqual([ti, { code: 0, out: "", err: "" }]);
+  for (const env of [{ HC_TERMINAL_ID: "t43" }, {}]) expect((await check(pi(b, ...piEdits(b)[0]), env)).code).toBe(0);
+  // outside a terminal the session id keys the guard, as loomr lead --agent pi sets it up
+  await cli(b, ["guard", "on", "--session", "P1"]);
+  expect((await check(pi(b, ...piEdits(b)[0]), {})).code).toBe(2);
+});
+
+test("Pi: inside an hc terminal a bare hc send is refused for workers too, with no lead anywhere; envelopes and --from pass", async () => {
+  const b = box(), at = { HC_TERMINAL_ID: "t7" };
+  const send = (command, env = at) => cli(b, ["guard", "--agent", "pi"], pi(b, "bash", { command }), env);
+  const all = async () => {
+    for (const c of bareSends) expect([c, await send(c)]).toEqual([c, { code: 2, out: "", err: 'blocked: hc send between agents must start with <hc> or <loomr> (or pass --from). Retry with "<hc> ..."' }]);
+    for (const c of envelopedSends) expect([c, (await send(c)).code]).toEqual([c, 0]);
+    expect((await send(bareSends[0], {})).code).toBe(0);
+  };
+  expect(existsSync(join(b.home, "state/orchestrators"))).toBe(false);
+  await all();
+  await cli(b, ["guard", "on"], "", at);
+  await all();
+});
+
+test("guard install/uninstall: Pi's extension comes and goes alone, --dry-run writes nothing, no Pi means no folder, a foreign file stays", async () => {
+  const b = box(), dir = join(b.home, ".pi/agent"), ours = join(dir, "extensions/loomr-guard.ts"), theirs = join(dir, "extensions/herdr-agent-state.ts");
+  for (const sub of ["install", "uninstall"]) expect((await cli(b, ["guard", sub])).out).not.toContain(".pi");
+  expect(existsSync(join(b.home, ".pi"))).toBe(false);
+  mkdirSync(dir, { recursive: true });
+  expect((await cli(b, ["guard", "install", "--dry-run"])).out).toContain("would  install Pi extension loomr guard in " + ours + "\n");
+  expect(existsSync(join(dir, "extensions"))).toBe(false);
+  mkdirSync(join(dir, "extensions"));
+  writeFileSync(theirs, "// theirs\n");
+  expect((await cli(b, ["guard", "install"])).out).toContain("installed Pi extension loomr guard in " + ours + "\n");
+  const text = readFileSync(ours, "utf8");
+  expect(text).toContain(JSON.stringify(b.home + "/.local/bin/loomr"));
+  expect((await cli(b, ["guard", "install"])).out).toContain("ok     Pi extension loomr guard in " + ours + "\n");
+  expect(installPi(ours, "/new/loomr")).toBe(true); // an older one is renewed
+  expect(readFileSync(ours, "utf8")).toBe(text.replace(b.home + "/.local/bin/loomr", "/new/loomr"));
+  expect((await cli(b, ["guard", "uninstall", "--dry-run"])).out).toContain("would  remove " + ours + "\n");
+  expect(existsSync(ours)).toBe(true);
+  expect((await cli(b, ["guard", "uninstall"])).out).toContain("remove " + ours + "\n");
+  expect([existsSync(ours), readFileSync(theirs, "utf8")]).toEqual([false, "// theirs\n"]);
+  expect((await cli(b, ["guard", "uninstall"])).out).toContain("ok     no loomr guard extension at " + ours + "\n");
+  writeFileSync(ours, "// my own\n");
+  const r = await cli(b, ["guard", "install"]);
+  expect([r.code, r.err.includes("refuse: " + ours + " is not loomr's, left untouched")]).toEqual([1, true]);
+  expect((await cli(b, ["guard", "uninstall"])).code).toBe(0);
+  expect(readFileSync(ours, "utf8")).toBe("// my own\n");
+  // PI_CODING_AGENT_DIR moves it, ~ included, as Pi reads it
+  mkdirSync(join(b.home, "pi2"));
+  await cli(b, ["guard", "install"], "", { PI_CODING_AGENT_DIR: "~/pi2" });
+  expect(existsSync(join(b.home, "pi2/extensions/loomr-guard.ts"))).toBe(true);
+});
+
+test("guard install --dry-run writes no Claude, AGY or Codex file either", async () => {
+  const b = box();
+  for (const d of [".gemini/config", ".codex"]) mkdirSync(join(b.home, d), { recursive: true });
+  const r = await cli(b, ["guard", "install", "--dry-run"]);
+  expect(r.out.match(/^would  install /gm)).toHaveLength(3);
+  for (const p of [".claude/settings.json", ".gemini/config/hooks.json", ".codex/hooks.json"]) expect([p, existsSync(join(b.home, p))]).toEqual([p, false]);
+});
+
+// The installed extension itself, on a stand-in for Pi's event bus, with the real loomr behind it in a clean environment.
+async function piHost(b, terminal) {
+  mkdirSync(join(b.home, ".pi/agent"), { recursive: true });
+  mkdirSync(join(b.home, ".local/bin"), { recursive: true });
+  const bin = join(b.home, ".local/bin/loomr");
+  writeFileSync(bin, '#!/bin/sh\nexec env -i PATH="$PATH" HOME="' + b.home + '" FEED_FILE="' + b.feed + '" FEED_LIVE="" ' + (terminal ? "HC_TERMINAL_ID=" + terminal : "") + ' "' + process.execPath + '" "' + join(import.meta.dir, "../cli/feed.js") + '" "$@"\n');
+  chmodSync(bin, 0o755);
+  await cli(b, ["guard", "install"]);
+  const on = {}, ctx = { cwd: b.repo, sessionManager: { getSessionId: () => "P1" } };
+  (await import(join(b.home, ".pi/agent/extensions/loomr-guard.ts"))).default({ on: (name, fn) => { on[name] = fn; } });
+  const settle = (text, extra = {}) => on.agent_before_settle({ entries: [{ type: "custom", customType: "x" }], continue: false, outcome: "completed", context: { contextMessages: [{ role: "assistant", content: [{ type: "text", text: "older" }] }, { role: "assistant", content: [{ type: "thinking", thinking: "t" }, { type: "text", text }] }, { role: "user", content: "u" }] }, ...extra }, ctx);
+  return { bin, tool: (toolName, input) => on.tool_call({ toolName, input }, ctx), settle, start: (reason) => on.session_start({ reason }, ctx), compact: () => on.session_compact({}, ctx), run: () => on.before_agent_start({ systemPrompt: "BASE" }, ctx) };
+}
+
+test("Pi extension: a lead's repo edits and any bare hc send are blocked with the reason; a missing loomr blocks nothing", async () => {
+  const b = box(), h = await piHost(b, "t42"), bash = (command) => h.tool("bash", { command });
+  expect(await bash(bareSends[0])).toEqual({ block: true, reason: expect.stringContaining("must start with <hc> or <loomr>") });
+  expect(await h.tool("edit", { path: "cli/a.js" })).toBeUndefined();
+  await cli(b, ["guard", "on"], "", { HC_TERMINAL_ID: "t42" });
+  for (const r of [await h.tool("edit", { path: "cli/a.js" }), await h.tool("write", { path: "cli/a.js" }), await bash(writes[0])]) expect(r).toEqual({ block: true, reason: expect.stringContaining("loomr post") });
+  for (const r of [await h.tool("read", { path: "cli/a.js" }), await bash("git status"), await h.tool("write", { path: "PLAN.md" })]) expect(r).toBeUndefined();
+  writeFileSync(h.bin, "#!/no/such/interpreter\n");
+  expect(await h.tool("edit", { path: "cli/a.js" })).toBeUndefined();
+}, 30000);
+
+test("Pi extension: a lead that asks in chat goes on once with the Stop reason, then settles; a new prompt starts over", async () => {
+  const b = box(), h = await piHost(b, null), ask = asks[0];
+  expect(await h.settle(ask)).toBeUndefined(); // no lead
+  await cli(b, ["guard", "on", "--session", "P1"]);
+  const on = { entries: [{ type: "custom", customType: "x" }, { type: "custom_message", customType: "loomr-stop-guard", content: expect.stringContaining("--kind blocked"), display: false }], continue: true };
+  expect(await h.settle(reports[0])).toBeUndefined();
+  expect(await h.settle(ask, { outcome: "error" })).toBeUndefined();
+  expect(await h.settle(ask, { continue: true })).toBeUndefined();
+  expect(await h.settle(ask)).toEqual(on);
+  expect(await h.settle(ask)).toBeUndefined();
+  expect(await h.settle(ask)).toEqual(on);
+  await h.run(); // the run before ended without settling, say by Escape
+  expect(await h.settle(ask)).toEqual(on);
+}, 30000);
+
+test("Pi extension: after a compaction or /new the lead's runs carry a fresh L0 brief; a startup and a worker get none", async () => {
+  const b = box(), h = await piHost(b, null);
+  h.compact();
+  expect(await h.run()).toBeUndefined(); // no lead
+  await cli(b, ["guard", "on", "--session", "P1"]);
+  await cli(b, ["post", "--repo", "proj", "--title", "Mine", "--thread", "P1"]);
+  h.start("startup");
+  expect(await h.run()).toBeUndefined();
+  h.compact();
+  const first = await h.run();
+  expect(first.systemPrompt).toStartWith("BASE\n\nloomr L0 brief");
+  expect(first.systemPrompt).toContain("  P1 cursor:");
+  await cli(b, ["post", "--repo", "proj", "--title", "More", "--thread", "P2"]);
+  expect(await h.run()).toEqual(first); // every run until the next reload, the same text
+  h.start("new");
+  expect((await h.run()).systemPrompt).toContain("  P2 cursor:");
+}, 30000);

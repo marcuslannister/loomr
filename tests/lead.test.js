@@ -120,12 +120,14 @@ test("loomr lead becomes the agent: same pid, no loomr left above it, the marker
     expect(isOrchestrator(l.file, "t42")).toBe(false);
     expect([[...guardedTerminals(l.file)], l.marks()]).toEqual([[], []]);
   }
-  // claude outside a terminal keys its own session, and goes the same way
-  const own = launch([bin], "claude");
-  expect((await own.done).code).toBe(7);
-  expect(own.who().pid).toBe(String(own.pid));
-  expect(JSON.parse(readFileSync(join(own.out, "marker"), "utf8"))).toMatchObject({ terminal: null, pid: own.pid });
-  expect([[...guardedTerminals(own.file)], own.marks()]).toEqual([[], []]);
+  // claude and pi outside a terminal key their own session, and go the same way
+  for (const agent of ["claude", "pi"]) {
+    const own = launch([bin], agent);
+    expect((await own.done).code).toBe(7);
+    expect(own.who().pid).toBe(String(own.pid));
+    expect(JSON.parse(readFileSync(join(own.out, "marker"), "utf8"))).toMatchObject({ terminal: null, agent, pid: own.pid });
+    expect([[...guardedTerminals(own.file)], own.marks()]).toEqual([[], []]);
+  }
   // no such agent, or one the kernel refuses: a clear line, 127, no marker
   for (const [stub, why] of [[null, /not found on PATH/], ["#!/no/such/interpreter\n", /ENOENT/]]) {
     const l = launch([bin], "agy", { stub, env: { HC_TERMINAL_ID: "t42" } }), r = await l.done;

@@ -8,7 +8,9 @@ export const AGENTS = {
   // AGY asks to trust each new directory, and --dangerously-skip-permissions alone does not answer that (agy 1.5.30).
   // The worktree is trusted through --settings, which lasts for this session and never touches the user's settings.json.
   agy: (model, prompt, cwd) => ["agy", ...(model ? ["--model", model] : []), "--settings", JSON.stringify({ trustedWorkspaces: [cwd] }), "--dangerously-skip-permissions", "-i", prompt],
-  pi: (model, prompt) => ["pi", ...(model ? ["--model", model] : []), prompt],
+  // Pi asks to trust a directory that has .pi or .agents/skills resources. --approve answers for this run only and loads
+  // them; --no-approve would skip the prompt too, but leave the worker without the repo's own skills and settings.
+  pi: (model, prompt) => ["pi", ...(model ? ["--model", model] : []), "--approve", prompt],
 };
 export const DEFAULT_ACCEPT = "Post evidence for each acceptance criterion in the thread.";
 export const slugOf = (thread) => thread.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "thread";

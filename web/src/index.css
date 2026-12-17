@@ -61,7 +61,7 @@
 
 @layer base {
   * { @apply border-border outline-ring/40; scrollbar-width: thin; scrollbar-color: var(--hair-2) transparent; }
-  html, body, #root { height: 100%; overflow: hidden; }
+  html, body, #root { height: 100%; overflow: hidden; overscroll-behavior: none; }
   body { @apply bg-canvas text-foreground font-sans antialiased; font-size: 13.5px; line-height: 1.5; font-feature-settings: "cv11", "ss01"; -webkit-text-size-adjust: 100%; }
   input, textarea { caret-color: var(--ink); }
   ::selection { background: var(--soft-2); }
@@ -279,7 +279,7 @@
   .seg-btn { height: 34px; padding: 0 10px; font-size: 13px; }
   .srow { height: 40px; }
   :root { --fold-w: 36px; }
-  .reply input { height: 42px; font-size: 14px; }
+  .reply input { height: 42px; font-size: 16px; }
   .term-link { height: 32px; }
 }
 
@@ -348,3 +348,7 @@
 @keyframes caret { 50% { opacity: 0; } }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes dotfade { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+
+/* iOS Safari zooms into a field under 16px on focus and stays zoomed. Unlayered, so it beats the size utilities;
+   zero specificity, so a field with a size of its own (the Outline's title) keeps it. */
+@media (pointer: coarse) { :where(input, textarea, select) { font-size: 16px; } }
