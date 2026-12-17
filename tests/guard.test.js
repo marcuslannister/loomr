@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run } from "../cli/feed.js";
-import { installPi, hook, verdict, bashTargets, bareHcSend, install, asksHuman, isOrchestrator, preToolUse, installAgent, uninstall, AGENT_HOOKS, customNames, guardedTerminals, markerOf, nameTerminal, HOOK_MATCHER, BRIEF_MATCHER } from "../cli/guard.js";
+import { installPi, hook, verdict, bashTargets, bareHcSend, install, asksHuman, asksToContinue, pseudoPromptVerdict, stopVerdict, PIPELINE_REASON, STOP_REASON, isOrchestrator, preToolUse, installAgent, uninstall, AGENT_HOOKS, customNames, guardedTerminals, markerOf, nameTerminal, HOOK_MATCHER, BRIEF_MATCHER } from "../cli/guard.js";
 
 const box = () => {
   const home = mkdtempSync(join(tmpdir(), "guard-home-"));
@@ -212,6 +212,87 @@ test("stop: a fresh blocked card that is still blocked lets the lead stop; stale
   await expect(run(["guard", "stop"], { env, stdin: () => msg, now: later })).rejects.toMatchObject({ exit: 2 });
   await cli(b, ["reply", "T1", "--kind", "decision", "--role", "human", "A"]); // answered → no longer blocked
   expect((await cli(b, ["guard", "stop"], msg)).code).toBe(2);
+});
+
+const continues = ["Step B is merged. Should I continue to step C?", "Want me to proceed with D?", "B is verified. Ready for step C.", "Shall I move on to the next step?", "Let me know if you want me to continue.", "Would you like me to go ahead with phase 2?",
+  "B 已合并，要不要继续推进？", "是否继续推进 C", "接下来要不要做 D？", "要我继续吗", "B 完成了，需要我现在开始下一步吗？", "可以继续推进到步骤 C 吗？"];
+const summaries = ["Pipeline done: A, B, C and D are verified, main is green.", "Worker launched on step C; CI continues.", "B is verified, so I dispatched C and will continue with D once it lands.", "进展：C 已派发，继续盯 CI。", "A、B、C、D 全部验收通过，流水线已到终态。"];
+// The lead of repo "proj" (b.repo's name), and the plan a -> b -> c with c at L2.
+async function pipeline() {
+  const b = box();
+  await cli(b, ["guard", "on", "--session", "S1"]);
+  const goal = (id, ...more) => cli(b, ["post", "--repo", "proj", "--title", id, "--thread", id, "--tier", "L0", "--owns", "src/", ...more]);
+  await goal("A"); await goal("B", "--needs", "A"); await cli(b, ["post", "--repo", "proj", "--title", "C", "--thread", "C", "--tier", "L2", "--needs", "B"]);
+  const verify = async (id, head) => { await cli(b, ["reply", id, "--kind", "evidence", "--cmd", "t", "--exit", "0", "--head", head, "done"]); expect((await cli(b, ["verify", "--repo", "proj", "--head", head, "--cmd", "t", "--exit", "0"])).code).toBe(0); };
+  const said = async (msg, now = Date.now()) => stopVerdict(stop(b, msg), b.feed, {}, now);
+  return { b, goal, verify, said, cli: (...a) => cli(b, a) };
+}
+const LATER = () => Date.now() + 11 * 60 * 1000; // past the window in which any blocked card lets the lead stop
+
+test("asksToContinue: leave to go on is caught in English and Chinese, reports and other questions are not", () => {
+  for (const m of continues) expect([m, asksToContinue(m)]).toEqual([m, true]);
+  for (const m of [...summaries, ...reports, "Should I merge it now?", "选 A 还是 B？", "要不要顺手把旧表删了？"]) expect([m, asksToContinue(m)]).toEqual([m, false]);
+  expect(asksToContinue(undefined)).toBe(false);
+});
+
+test("stop: asking whether to go on is refused while a goal is ready or running", async () => {
+  const p = await pipeline();
+  for (const m of continues) {
+    expect([m, await p.said(m)]).toEqual([m, PIPELINE_REASON]);
+    expect([m, await pseudoPromptVerdict(m, p.b.feed, "proj")]).toEqual([m, PIPELINE_REASON]);
+  }
+  for (const m of summaries) expect([m, await p.said(m)]).toEqual([m, null]);
+  const r = await cli(p.b, ["guard", "stop"], stop(p.b, continues[0]));
+  expect([r.code, r.err]).toEqual([2, PIPELINE_REASON]);
+  expect((await cli(p.b, ["guard", "stop"], stop(p.b, continues[0], { stop_hook_active: true }))).code).toBe(0); // one nudge, no loop
+  await p.cli("dispatch", "A", "--worker", "w", "--terminal", "w1", "--accept", "go"); // ready, then running
+  expect(await p.said(continues[0])).toBe(PIPELINE_REASON);
+  expect(await pseudoPromptVerdict(continues[0], p.b.feed, "elsewhere")).toBeNull();
+  await p.verify("A", "a".repeat(40)); // A done: B is the ready one
+  expect(await p.said(continues[0])).toBe(PIPELINE_REASON);
+});
+
+test("stop: at E = 0, or with only an L2 approval left, asking to go on is allowed; any other question still needs its card", async () => {
+  const p = await pipeline();
+  await p.verify("A", "a".repeat(40)); await p.verify("B", "b".repeat(40)); // C is L2: a human starts it
+  for (const m of [...continues, ...summaries]) expect([m, await p.said(m)]).toEqual([m, null]);
+  await p.verify("C", "c".repeat(40));
+  for (const m of [...continues, ...summaries]) expect([m, await p.said(m)]).toEqual([m, null]);
+  for (const m of asks) expect([m, await p.said(m)]).toEqual([m, STOP_REASON]);
+  expect(await p.said("要不要继续？另外选 A 还是 B？")).toBe(STOP_REASON);
+});
+
+test("stop: a hold, a pause and a blocked card are real barriers, however old; what they do not hold up still moves", async () => {
+  const held = await pipeline();
+  await held.cli("auto", "hold", "A", "--reason", "kernel refused it");
+  expect(await held.said(continues[0], LATER())).toBeNull(); // B waits for A, C for B
+  await held.goal("X");
+  expect(await held.said(continues[0], LATER())).toBe(PIPELINE_REASON);
+  await held.cli("auto", "pause", "--repo", "proj", "--reason", "freeze");
+  expect(await held.said(continues[0], LATER())).toBeNull();
+
+  const asked = await pipeline(), card = (t) => ["reply", t, "--role", "lead", "--kind", "blocked", "--blocked-kind", "awaiting_approval", "--option", "A", "--option", "B", "drop the table?"];
+  await asked.cli(...card("A"));
+  for (const now of [Date.now(), LATER()]) for (const m of continues) expect([m, await asked.said(m, now)]).toEqual([m, null]);
+  await asked.cli("reply", "A", "--kind", "decision", "--role", "human", "B"); // answered: it moves again
+  expect(await asked.said(continues[0])).toBe(PIPELINE_REASON);
+
+  const l2 = await pipeline(); // a card on an L2 goal nobody started holds up only that goal
+  await l2.cli(...card("C"));
+  expect(await l2.said(continues[0])).toBeNull(); // just posted
+  expect(await l2.said(continues[0], LATER())).toBe(PIPELINE_REASON);
+});
+
+test("stop: the plan is the one of the lead's own repo; with no autonomous goal there the Inbox rule stands", async () => {
+  const p = await pipeline();
+  expect(await stopVerdict(stop(p.b, continues[0], { session_id: "W9" }), p.b.feed, {}, Date.now())).toBeNull(); // not a lead
+  const other = join(p.b.home, "other");
+  mkdirSync(join(other, ".git"), { recursive: true });
+  const from = (cwd, msg) => stopVerdict(stop(p.b, msg, { cwd }), p.b.feed, {}, Date.now());
+  expect(await from(other, continues[0])).toBe(STOP_REASON);
+  expect(await from(other, "B is verified. Ready for step C.")).toBeNull();
+  writeFileSync(markerOf(p.b.feed, "S1"), JSON.stringify({ repo: "proj", terminal: null, cwd: other })); // loomr lead records the repo
+  expect(await from(other, continues[0])).toBe(PIPELINE_REASON);
 });
 
 test("compiled binary: non-lead pass path median < 15ms", async () => {

@@ -11,9 +11,21 @@ export const AGENT_HOOKS = {
 };
 export const STOP_WINDOW_MS = 600_000;
 export const STOP_REASON = "You asked the human in chat, but nothing is in the Inbox. Make reversible decisions yourself and keep going. If the human must decide, run loomr reply <T> --kind blocked --blocked-kind awaiting_approval --option <A> --option <B> --recommend <A> \"<context>\" first, then stop.";
+export const PIPELINE_REASON = "Pipeline still has ready/active goals (E > 0) with no irreversible barrier. Management by Exception: do not ask whether to continue \u2014 push the pipeline forward or record a real blocked exception.";
 const CODE = new Set("js mjs cjs jsx ts mts cts tsx py rb go rs java kt kts swift c h cc cpp hpp m mm cs php sh bash zsh fish sql vue svelte css scss sass less html lua dart scala ex exs zig ipynb json jsonc yaml yml toml".split(" "));
 // Chinese asking phrases first (\u-escaped: waiting for you, please decide, you decide, pick A or B, reply with, confirm, shall I), then English ones.
 const ASKS = /\u7b49\u4f60[:\uff1a]|\u7b49\u4f60(\u6765)?(\u62cd\u677f|\u5b9a|\u51b3\u5b9a|\u786e\u8ba4|\u9009|\u56de\u590d)|\u8bf7(\u4f60)?\u62cd\u677f|\u4f60(\u6765)?\u5b9a[\u5427\u3002\uff1f?\uff01!]|\u7531\u4f60(\u6765)?\u5b9a|\u9009\s*\S{1,20}?\s*\u8fd8\u662f|[AB12\u4e00\u4e8c]\s*\u8fd8\u662f\s*[AB12\u4e00\u4e8c]|\u4f60\u56de[\u300c"\u201c]|\u786e\u8ba4\u4e00\u4e0b|\u8981\u4e0d\u8981|\u662f\u5426\u9700\u8981\u4f60|\bwaiting (for|on) your\b|\byour call\b|\bshould I\b|\bdo you want me to\b|\bwhich (one|option) (do|would|should) you\b|\blet me know (which|whether|if)\b/i;
+// "May I go on with the plan?", in any wording: asked for leave (should I, want me to), ready for the next step, then in Chinese
+// (\u-escaped) whether to go on, what to do next, and a question that ends on going on.
+const GO_ON = "(?:(?:just|now|also|then|still)\\s+)?(?:continue|proceed|resume|move\\s+(?:on|forward|ahead)|go\\s+(?:on|ahead)|carry\\s+on|keep\\s+(?:going|pushing)|(?:start|begin|launch|dispatch|do|run|take)\\s+(?:on\\s+|with\\s+)?(?:the\\s+)?(?:next|step|phase|stage))\\b";
+const CONTINUE = new RegExp([
+  "\\b(?:should|shall|can|may|could)\\s+(?:I|we)\\s+" + GO_ON,
+  "(?:\\blet me know (?:if|whether) )?(?:\\byou(?:'d| would)? )?\\b(?:want|like|need)\\s+(?:me|us)\\s+to\\s+" + GO_ON,
+  "\\bready\\s+(?:for|to\\s+(?:start|begin|move\\s+(?:on\\s+)?to|proceed\\s+(?:to|with)))\\s+(?:the\\s+)?(?:next\\s+)?(?:step|phase|stage)\\b",
+  /(?:\u8981\u4e0d\u8981|\u662f\u5426(?:\u9700\u8981|\u5e94\u8be5|\u8981)?|\u9700\u4e0d\u9700\u8981|\u80fd\u4e0d\u80fd|\u53ef\u4e0d\u53ef\u4ee5|\u53ef\u5426)(?:\u6211\u4eec?|\u73b0\u5728|\u76f4\u63a5|\u9a6c\u4e0a|\u518d)*(?:\u7ee7\u7eed|\u63a5\u7740|\u5f80\u4e0b|\u63a8\u8fdb|(?:\u5f00\u59cb|\u542f\u52a8|\u8fdb\u5165|\u6267\u884c|\u505a)(?:\u4e0b\u4e00|\u6b65\u9aa4|\u9636\u6bb5|\u7b2c))/.source,
+  /\u63a5\u4e0b\u6765(?:\u6211\u4eec?)?(?:\u8981\u4e0d\u8981|\u662f\u5426|\u9700\u4e0d\u9700\u8981)/.source,
+  /(?:\u7ee7\u7eed|\u63a5\u7740|\u5f80\u4e0b|\u63a8\u8fdb|(?:\u5f00\u59cb|\u542f\u52a8|\u8fdb\u5165|\u6267\u884c|\u505a)(?:\u4e0b\u4e00|\u6b65\u9aa4|\u9636\u6bb5|\u7b2c))[^\u3002\uff01\uff1f!?\uff0c,\uff1b;\n]{0,20}(?:\u5417|[\uff1f?])/.source,
+].join("|"), "gi");
 
 export const markerOf = (feedFile, session) => dirname(feedFile) + "/orchestrators/" + session;
 const validSession = (s) => typeof s === "string" && /^[\w:-]{1,128}$/.test(s);
@@ -68,6 +80,7 @@ export function nameTerminal(feedFile, terminal, name) {
 }
 export const guardedTerminals = (feedFile) => new Set(terminalMarkers(feedFile).map((m) => m.terminal));
 export const asksHuman = (text) => typeof text === "string" && ASKS.test(text);
+export const asksToContinue = (text) => typeof text === "string" && text.search(CONTINUE) >= 0;
 
 export function isRepoCode(path, home) {
   if (!CODE.has(extname(path).slice(1).toLowerCase())) return false;
@@ -234,12 +247,45 @@ export function preToolUse(text, feedFile, home, env = {}, agent = null, shared 
   return reason && { reason, agy };
 }
 
-export async function stopHook(text, feedFile, env, now, load) {
-  const input = armed(text, feedFile, env);
-  if (!input || input.stop_hook_active || !asksHuman(input.last_assistant_message)) return null;
-  const { events, threads } = await load();
+// The repo an armed lead drives: its marker's, else the one its marker's or its session's directory is in.
+async function leadRepo(input, feedFile, env, known) {
+  const own = [input.session_id, env.HC_TERMINAL_ID, env.REX_BLOCK].filter(validSession).map((k) => readMarker(markerOf(feedFile, k))).filter((m) => m && m.guard !== false);
+  const named = own.find((m) => typeof m.repo === "string" && m.repo);
+  if (named) return named.repo;
+  const { repoOfCwd } = await import("./feed.js");
+  for (const cwd of [...own.map((m) => m.cwd), input.cwd]) { const repo = typeof cwd === "string" && repoOfCwd(cwd, known); if (repo) return repo; }
+  return typeof input.cwd === "string" && input.cwd ? (await import("./outline.js")).cwdRepo(input.cwd) : null;
+}
+
+// Where a repo's autonomous goals stand: "moving" while one can go on with no human (an attempt under way, or ready to launch),
+// "settled" when every one is verified, held, or behind a human (a question, a pause, an L2 approval), null when it has none.
+// An L2 goal is the human's to start, so it never counts as moving.
+async function pipelineOf(feedFile, repo) {
+  const [{ readEvents, foldThreads }, { foldAutoState, energyOf, stopReason }] = await Promise.all([import("./feed.js"), import("./reconciler.js")]);
+  const events = await readEvents(feedFile), threads = foldThreads(events), state = foldAutoState(events), byId = new Map(threads.map((t) => [t.thread, t]));
+  const energy = (id) => energyOf(byId.get(id), state.threads.get(id)), goals = [...state.threads.values()].filter((g) => g.repo === repo && !byId.get(g.thread).retired);
+  if (!goals.length) return null;
+  const moving = (g) => {
+    const t = byId.get(g.thread), round = g.attempts.filter((a) => !a.retired);
+    if (g.tier === "L2" || g.held || t.blocked_kind || !energy(g.thread)) return false;
+    return round.length ? round.some((a) => !["failed", "rejected", "cancelled"].includes(a.status)) : !t.shell && t.needs.every((id) => !energy(id));
+  };
+  return !stopReason(repo, threads, state) && goals.some(moving) ? "moving" : "settled";
+}
+// Why a lead may not stop on "shall I continue?": its plan can go on without an answer. Null when it asks no such thing, or cannot.
+export const pseudoPromptVerdict = async (text, feedFile, repo) => (repo && asksToContinue(text) && (await pipelineOf(feedFile, repo)) === "moving" ? PIPELINE_REASON : null);
+
+export async function stopVerdict(text, feedFile, env, now) {
+  const input = armed(text, feedFile, env), said = input?.last_assistant_message, goesOn = asksToContinue(said);
+  if (!input || input.stop_hook_active || !(goesOn || asksHuman(said))) return null;
+  const { readEvents, foldThreads } = await import("./feed.js"), events = await readEvents(feedFile), threads = foldThreads(events);
   const fresh = new Set(events.filter((e) => e.kind === "blocked" && now - Date.parse(e.ts) <= STOP_WINDOW_MS).map((e) => e.thread));
-  return threads.some((t) => fresh.has(t.thread) && t.blocked_kind && !t.retired) ? null : STOP_REASON;
+  if (threads.some((t) => fresh.has(t.thread) && t.blocked_kind && !t.retired)) return null;
+  const repo = goesOn ? await leadRepo(input, feedFile, env, new Set(threads.map((t) => t.repo))) : null, pseudo = await pseudoPromptVerdict(said, feedFile, repo);
+  if (pseudo) return pseudo;
+  // A settled plan leaves nothing to push, so asking to go on is fair there. Any other question still needs its Inbox card.
+  const rest = repo && (await pipelineOf(feedFile, repo)) === "settled" ? said.replace(CONTINUE, " ") : said;
+  return asksHuman(rest) ? STOP_REASON : null;
 }
 
 function inherit(text, feedFile, env) {

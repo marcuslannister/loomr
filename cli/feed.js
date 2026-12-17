@@ -1,4 +1,4 @@
-import { openSync, closeSync, readSync, writeSync, readFileSync, statSync, mkdirSync, existsSync, writeFileSync, renameSync } from "node:fs";
+import { openSync, closeSync, readSync, writeSync, ftruncateSync, readFileSync, statSync, mkdirSync, existsSync, writeFileSync, renameSync } from "node:fs";
 import { makeRuntime, runtimeOf, spawnExec } from "./runtime.js";
 import { enqueueNotification, holds, liveSnapshot, recordRawSend, serveAlive, wasRawSent } from "./notify-queue.js";
 import { pinArtifacts, hrefOf, clip, oneLine, isLive, isReady, isStale } from "../mods/spec01-panel/panel.js";
@@ -197,18 +197,28 @@ async function flock() {
 export async function lockExclusive(fd) { if ((await flock())(fd, 2) !== 0) fail("flock failed"); }
 // LOCK_EX | LOCK_NB: false at once when another open file holds it. The lock goes with the descriptor, so a crash frees it.
 export const tryLock = async (fd) => (await flock())(fd, 2 | 4) === 0;
-export async function appendEvent(path, idempotencyKey, build) {
+// Appends every event that build(events) returns, or none: one lock, one write, and a write cut short is taken back.
+export async function appendEvents(path, build) {
   mkdirSync(dirname(path), { recursive: true });
   const fd = openSync(path, "a");
   try {
     await lockExclusive(fd);
-    const { events, size, endsWithNl } = readCachedSync(path);
-    const existing = idempotencyKey && events.find((e) => e.idempotency_key === idempotencyKey);
-    if (existing) return { event: existing, duplicate: true };
-    const event = checkEvent(await build(events));
-    writeSync(fd, (size > 0n && !endsWithNl ? "\n" : "") + JSON.stringify(event) + "\n");
-    return { event, duplicate: false };
+    const { events, size, endsWithNl } = readCachedSync(path), added = (await build(events)).map(checkEvent);
+    if (!added.length) return added;
+    const data = Buffer.from((size > 0n && !endsWithNl ? "\n" : "") + added.map((e) => JSON.stringify(e) + "\n").join(""));
+    let wrote = 0;
+    try { wrote = writeSync(fd, data); } finally { if (wrote !== data.length) ftruncateSync(fd, Number(size)); }
+    if (wrote !== data.length) fail("the feed took only " + wrote + " of " + data.length + " bytes, nothing was recorded");
+    return added;
   } finally { closeSync(fd); }
+}
+export async function appendEvent(path, idempotencyKey, build) {
+  let existing = null;
+  const [event] = await appendEvents(path, async (events) => {
+    existing = (idempotencyKey && events.find((e) => e.idempotency_key === idempotencyKey)) || null;
+    return existing ? [] : [await build(events)];
+  });
+  return existing ? { event: existing, duplicate: true } : { event, duplicate: false };
 }
 
 export const shortHead = (h) => (h ?? "").slice(0, 7);
@@ -508,6 +518,7 @@ const USAGE = [
   "loomr lead rename <terminal> --name <label>   name a live lead, --name \"\" for its default again",
   "loomr config [--json] | config set lead.agent|lead.model|worker.agent|worker.model|decision.provider|decision.light_model|decision.heavy_model <value>   show which agent and model the lead and the workers get and where each comes from, or save one (\"\" clears it). Order: --agent/--model, env, config file, first agent CLI on PATH (lead: agy, claude, codex, pi; worker: claude, codex, agy, pi); another vendor's model is refused, except on pi. Optional decision model (off by default, needs its API key): with both tiers set, post|dispatch --launch without --model asks it light or heavy and takes that tier's model; any failure keeps the usual model",
   "loomr post --repo <r> --title <t> [--thread <id>] [--parent <t>] [--needs <a,b>] [--body <t>|-] [--auto] [--tier L0|L1|L2] [--owns <p1,p2,...>] [--launch --model <m> ...]   --auto hands the goal to loomr auto: tier L0 (one worker) unless --tier says L1 (several models race, the first proven branch wins) or L2 (never launched, waits for your approval). --owns (or an \"OWNS:\" bullet list in the body) names the only paths its branch may change: dir/, an exact path, or a glob with *",
+  "loomr apply [<file>|-] [--repo <r>] [--dry-run] [--json]   post an approved multi-step plan as autonomous goals, all of them or none. The plan is JSON, from a file or stdin: {\"repo\": \"app\", \"steps\": [{\"id\": \"a\", \"title\": \"...\", \"body\": \"...\", \"tier\": \"L0\", \"owns\": [\"src/a.js\"], \"needs\": []}, ...]}. id is local to the plan; needs names other ids of the plan or existing threads; tier is L0 unless set, and L0 and L1 must declare owns. An unknown key or reference, a duplicate id or a cycle refuses the whole plan. --repo wins over the plan's repo; --dry-run checks the plan and prints its order, and writes nothing",
   "loomr auto status [--repo <r>] [--json] | auto tick [--repo <r>] [--repo-dir <d>] [--dry-run] [--json] | auto hold <t> --reason <s> | auto resume <t> | auto pause --repo <r> [--reason <s>] | auto unpause --repo <r>   autonomous delivery of the goals posted with --auto. tick takes one step, then exits: fail an attempt whose terminal died, probe a delivered branch, deliver a proven one, prove a finished one (critical paths, OWNS, weakened tests, then the check), or launch the next ready goal. The critical paths and the check, deliver and probe commands come from .loomr/contract.json on the repo's main (loomr init writes one); without it nothing launches. status shows each goal's energy: E4 open, E3 candidate, E2 proven, E1 delivered, E0 verified. A failed goal is held until resume; an L0 goal with a dead end or a failed attempt launches next as L1; a BLOCKED thread, a pause or 2 failed ships in a row stop the whole repo, and unpause also closes that circuit. Config file section: {\"auto\": {\"wip\": 2, \"l0\": [\"claude:opus\"], \"l1\": [\"claude:opus\", \"agy\"]}}",
   "loomr init [--dir <path>] [--force] [--json]   write .loomr/contract.json for the git repo at --dir (default: here) from the stack found there: critical (paths only a human may merge), check (run in the branch's worktree before its proof), deliver (run in the main checkout, must be safe to run twice), probe (optional, run after deliver; the goal is verified only when it exits 0). deliver and probe get LOOMR_BRANCH, LOOMR_HEAD, LOOMR_THREAD and LOOMR_REPO. Review it and commit it to main, the only place it is read from; an existing one is kept unless --force",
   "loomr dispatch <t> (--worker <w> --terminal <id> --accept <t>|- | --launch --model <m> [--repo-dir <d>] [--agent claude|agy|codex|pi] [--cmd <c>]) [--runtime auto|hc|rex] [--force]",
@@ -608,7 +619,7 @@ async function runGuard(rest, { env, stdin, now, exec }) {
     return { code: 0, out: no ? JSON.stringify({ decision: "deny", reason: no.reason }) + "\n" : "" };
   }
   if (sub === "stop") {
-    const reason = await guardMod.stopHook(await stdin(), file, env, now, async () => { const events = await readEvents(file); return { events, threads: foldThreads(events) }; });
+    const reason = await guardMod.stopVerdict(await stdin(), file, env, now);
     if (reason) throw new Exit(2, reason);
     return { code: 0, out: "" };
   }
@@ -860,6 +871,12 @@ export async function run(argv, deps = {}) {
     if (!v.launch) return posted;
     const launched = await launchThread(posted.event.thread, v.accept && v.accept !== "-" ? v.accept : null, picked, key ? key + ":dispatch" : null);
     return { code: 0, out: posted.out + launched.out };
+  }
+  if (command === "apply") {
+    if (positionals.length > 1) usage("apply takes one plan file, or - for stdin");
+    const src = positionals[0] ?? "-", text = src === "-" ? await stdin() : await Bun.file(src).text().catch(() => usage("cannot read the plan " + src));
+    const { applyPlan, formatApply } = await import("./apply.js"), r = await applyPlan({ text, repo: v.repo ?? null, file, author, terminal, now, dryRun: Boolean(v["dry-run"]) });
+    return emit(r, formatApply(r));
   }
   if (command === "dispatch") {
     if (v.launch) { const accept = await textArg(v.accept, stdin), picked = await launchAgent(threadTask(positionals[0], accept)); return launchThread(positionals[0], accept, picked); }
