@@ -1,16 +1,23 @@
 // The trusted computing base of autonomous delivery: the one place that decides whether a worker's branch may merge with no
-// human looking. verifyCandidate reads only git and the thread's declared scope, never a worker's claim, and returns a
-// proof bound to one commit. Keep this file small, and keep it free of state, the feed and the network (bar the optional brake).
+// human looking. verifyCandidate reads only git (main's contract included) and the thread's declared scope, never a worker's
+// claim, and returns a proof bound to one commit. Keep this file small, and keep it free of state, the feed and the network (bar the optional brake).
+import { CONTRACT_PATH, loadContract } from "./contract.js";
 import { decide, decisionSettings, DEFAULT_TIMEOUT_MS } from "./decide.js";
 import { spawnExec } from "./runtime.js";
 
+// A path pattern: "dir/" covers everything under it; "*" alone everything; inside a path * stays in one segment, ** crosses them.
+const globRe = (g) => new RegExp("^" + g.split(/(\*\*|\*)/).map((s) => (s === "**" ? ".*" : s === "*" ? "[^/]*" : s.replace(/[.+?^$\x7b}()|[\]\\]/g, "\\$&"))).join("") + "$", "s");
+const covers = (p, file) => p === "*" || p === file || (p.endsWith("/") && !p.includes("*") && file.startsWith(p)) || (p.includes("*") && globRe(p.endsWith("/") ? p + "**" : p).test(file));
+
 // --- Gate 1: policy ----------------------------------------------------------------------------------------------------
-// cli/policy.js's two sets, plus this file: a worker must never auto-merge an edit to its own judge. Not imported, because
-// policy.js has a top-level await that the --bytecode binary cannot bundle; tests/kernel.test.js holds the sets equal.
-export const CRITICAL = ["cli/guard.js", "scripts/harness.sh", "install.sh", "cli/policy.js", "cli/kernel.js"];
+// The critical patterns are the repo's own, from its contract, and always include the contract: a worker must never auto-merge
+// an edit to its own judge. A folder listed without its slash is covered whole, since a pattern that guards nothing is worse.
+export const criticalFiles = (files, critical) => files.filter((f) => [...critical, CONTRACT_PATH].some((p) => covers(p, f) || f.startsWith(p + "/")));
+// cli/policy.js's set. Not imported, because policy.js has a top-level await that the --bytecode binary cannot bundle;
+// tests/kernel.test.js holds the two equal.
 export const DOCS = [/^[^/]+\.md$/, /^docs\//, /^preview\.png$/];
-export function classifyPaths(files) {
-  if (files.some((f) => CRITICAL.includes(f))) return "critical";
+export function classifyPaths(files, critical) {
+  if (criticalFiles(files, critical).length) return "critical";
   return files.length && files.every((f) => DOCS.some((re) => re.test(f))) ? "docs" : "standard";
 }
 
@@ -30,12 +37,9 @@ export function parseOwns(thread) {
   }
   return out.filter(Boolean).length ? out.filter(Boolean) : null;
 }
-// "dir/" owns everything under it; "*" alone owns everything; inside a path * stays in one segment and ** crosses them.
-const globRe = (g) => new RegExp("^" + g.split(/(\*\*|\*)/).map((s) => (s === "**" ? ".*" : s === "*" ? "[^/]*" : s.replace(/[.+?^$\x7b}()|[\]\\]/g, "\\$&"))).join("") + "$");
-const owned = (file, o) => o === "*" || o === file || (o.endsWith("/") && !o.includes("*") && file.startsWith(o)) || (o.includes("*") && globRe(o.endsWith("/") ? o + "**" : o).test(file));
 // Fails closed: with nothing owned (null or []), every changed file is a violation.
 export function checkOwns(changedFiles, owns) {
-  const violations = changedFiles.filter((f) => !(owns ?? []).some((o) => owned(f, cleanPath(o))));
+  const violations = changedFiles.filter((f) => !(owns ?? []).some((o) => covers(cleanPath(o), f)));
   return { ok: !violations.length, violations };
 }
 
@@ -157,9 +161,10 @@ async function brake({ changedFiles, diffStat, title, owns }, { env, decideFn, t
 }
 
 // --- The verdict ---------------------------------------------------------------------------------------------------------
-// {ok: true, proof: {branch, head, tier, changedFiles, stats, ts}} or {ok: false, gate, reason, ...}. Gates run in order, and
+// {ok: true, proof: {branch, head, tier, changedFiles, stats, ts}} or {ok: false, gate, reason, ...}. contract: already read
+// from baseRef by the caller; without it, it is read here, and a repo that has none gets no proof. Gates run in order, and
 // the brake runs last, so it can turn a pass into a hold and never the reverse. Anything git cannot answer is a refusal.
-export async function verifyCandidate({ repoDir, baseRef = "main", branch, thread, env = process.env, exec = spawnExec, decideFn, timeoutMs = DEFAULT_TIMEOUT_MS + 1000 }) {
+export async function verifyCandidate({ repoDir, baseRef = "main", branch, thread, contract = null, env = process.env, exec = spawnExec, decideFn, timeoutMs = DEFAULT_TIMEOUT_MS + 1000 }) {
   const no = (gate, reason, more = {}) => ({ ok: false, gate, reason, ...more });
   const git = async (...args) => { const r = await exec(["git", "-C", repoDir, "--literal-pathspecs", "-c", "core.quotePath=false", ...args]); if (r.code !== 0) throw new Error("git " + args[0] + " failed: " + String(r.stderr || r.stdout).trim().split("\n")[0]); return r.stdout; };
   const commit = async (ref) => (await git("rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}")).trim();
@@ -176,8 +181,13 @@ export async function verifyCandidate({ repoDir, baseRef = "main", branch, threa
   } catch (e) { return no("git", e.message); }
   if (!changedFiles.length) return no("git", branch + " changes nothing against " + baseRef);
 
-  const tier = classifyPaths(changedFiles);
-  if (tier === "critical") return no("policy", "critical tier requires human --ack-critical", { files: changedFiles.filter((f) => CRITICAL.includes(f)) });
+  if (!contract) {
+    const read = await loadContract(repoDir, { ref: baseRef, exec });
+    if (!read.ok) return no("contract", read.error);
+    contract = read.contract;
+  }
+  const tier = classifyPaths(changedFiles, contract.critical);
+  if (tier === "critical") return no("policy", "critical tier requires human --ack-critical", { files: criticalFiles(changedFiles, contract.critical) });
   const owns = parseOwns(thread), scope = checkOwns(changedFiles, owns);
   if (!scope.ok) return no("owns", (owns ? "changed outside OWNS: " : "the thread declares no OWNS, so nothing may change: ") + scope.violations.join(", "), { violations: scope.violations });
   const tested = checkGoodhart(diffText);

@@ -17,6 +17,8 @@ These are the rules the code does not show. For commands and flags, run `loomr -
 
 ## Hard rules
 
+- Code is the single source of truth. Agents emit only facts and artifacts; code alone derives and enforces state, transitions and gates.
+- No legacy baggage and no compatibility shims. Build and refactor straight to the target state, with no fallback paths, deprecation wrappers or transitional shims. The append-only log invariants above still hold: old events are never rewritten and stay readable.
 - `./scripts/harness.sh check` is the only acceptance path, and `./scripts/harness.sh ship` is the only release path. Do not assemble a substitute.
 - Commit before you run `check`, and do not edit files while it runs. A run that changes the checkout is RED.
 - When the harness contract drifts, change `scripts/harness.sh` and `tests/harness.test.js` in one commit. Never bypass the harness.

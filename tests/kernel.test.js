@@ -4,15 +4,18 @@ import { test, expect } from "bun:test";
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { CRITICAL, DOCS, checkGoodhart, checkOwns, classifyPaths, parseOwns, verifyCandidate } from "../cli/kernel.js";
+import { DOCS, checkGoodhart, checkOwns, classifyPaths, parseOwns, verifyCandidate } from "../cli/kernel.js";
+import { CONTRACT_PATH } from "../cli/contract.js";
 import * as policy from "../cli/policy.js";
+
+const OWN = readFileSync(join(import.meta.dir, "..", CONTRACT_PATH), "utf8"), CRITICAL = JSON.parse(OWN).critical;
 
 const SUITE = [
   'import { test, expect } from "bun:test";', "",
   'test("adds", () => {', "  expect(add(1, 2)).toBe(3);", "  expect(add(0, 0)).toBe(0);", "  expect(add(-1, 1)).toBe(0);", "});", "",
   'test("url", () => {', '  expect(link()).toBe("https://x.dev/a"); // keeps the scheme', "});", "",
 ].join("\n");
-const BASE = { "src/add.js": "export const add = (a, b) => a + b;\n", "tests/add.test.js": SUITE, "README.md": "# app\n" };
+const BASE = { "src/add.js": "export const add = (a, b) => a + b;\n", "tests/add.test.js": SUITE, "README.md": "# app\n", [CONTRACT_PATH]: OWN };
 
 // A repo whose main holds BASE and whose branch "wt/t" holds the edits ({path: text|null}, or a function of SUITE for the suite).
 function candidate(edits, base = BASE) {
@@ -82,11 +85,11 @@ test("a regex with quotes or slashes in it does not throw the scanner off", () =
 });
 
 // --- policy --------------------------------------------------------------------------------------------------------------
-test("the kernel's policy is cli/policy.js's, plus itself", () => {
-  expect(CRITICAL).toEqual([...policy.CRITICAL, "cli/kernel.js"]);
+test("loomr's own contract guards cli/policy.js's critical paths, plus the kernel and the contract", () => {
+  expect([...CRITICAL].sort()).toEqual([...policy.CRITICAL, "cli/kernel.js", CONTRACT_PATH].sort());
   expect(DOCS.map(String)).toEqual(policy.DOCS.map(String));
-  for (const files of [[], ["README.md"], ["docs/a.png", "AGENT.md"], ["README.md", "cli/feed.js"], ["install.sh"], ["web/README.md"], ["cli/guard.js", "docs/a.md"]]) expect([files, classifyPaths(files)]).toEqual([files, policy.classifyFiles(files)]);
-  expect(classifyPaths(["cli/kernel.js"])).toBe("critical");
+  for (const files of [[], ["README.md"], ["docs/a.png", "AGENT.md"], ["README.md", "cli/feed.js"], ["install.sh"], ["web/README.md"], ["cli/guard.js", "docs/a.md"]]) expect([files, classifyPaths(files, CRITICAL)]).toEqual([files, policy.classifyFiles(files)]);
+  expect(classifyPaths(["cli/kernel.js"], CRITICAL)).toBe("critical");
 });
 
 test("a critical path never gets a proof, the kernel's own file included, whatever the thread owns", async () => {
@@ -95,10 +98,30 @@ test("a critical path never gets a proof, the kernel's own file included, whatev
   expect(await candidate({ "cli/kernel.js": null, "cli/k.js": "a\nb\n" }, { ...BASE, "cli/kernel.js": "a\nb\n" }).verify()).toMatchObject({ gate: "policy" });
 });
 
+test("critical patterns are the repo's own: exact paths, dir/, a bare folder and globs; the contract guards itself unlisted", () => {
+  const critical = ["deploy.sh", "infra/", "db", ".github/**/*.yml", "apps/*/auth.ts"];
+  const hit = ["deploy.sh", "infra/a/b.tf", "db/schema.sql", ".github/workflows/ci.yml", "apps/web/auth.ts", CONTRACT_PATH, "infra/a\nb"], miss = ["deploy.sh.bak", "infrared/a", "dbx", "apps/web/x/auth.ts", "src/deploy.sh", "cli/guard.js"];
+  for (const f of hit) expect([f, classifyPaths(["src/a.js", f], critical)]).toEqual([f, "critical"]);
+  for (const f of miss) expect([f, classifyPaths([f], critical)]).toEqual([f, "standard"]);
+  expect(classifyPaths([CONTRACT_PATH], [])).toBe("critical");
+});
+
+test("the contract that judges a branch is main's: a branch cannot relax it, and a repo without one gets no proof", async () => {
+  const lax = JSON.stringify({ ...JSON.parse(OWN), critical: [] });
+  const cheat = candidate({ [CONTRACT_PATH]: lax, "install.sh": "x\n" });
+  cheat.git("checkout", "-q", "wt/t"); // even while the branch is the one checked out
+  expect(await cheat.verify()).toMatchObject({ ok: false, gate: "policy", files: [CONTRACT_PATH, "install.sh"] });
+  const { [CONTRACT_PATH]: _, ...bare } = BASE;
+  expect(await candidate({ "src/add.js": "x\n", "scripts/harness.sh": "exit 0\n" }, bare).verify()).toEqual({ ok: false, gate: "contract", reason: "missing .loomr/contract.json \u2014 run loomr init" });
+  expect(await candidate({ "src/add.js": "x\n" }, { ...BASE, [CONTRACT_PATH]: "{}" }).verify()).toMatchObject({ ok: false, gate: "contract", reason: expect.stringContaining("version must be 1") });
+  // a caller that has read it already hands it over
+  expect(await candidate({ "src/add.js": "x\n" }, bare).verify({ contract: { critical: ["src/"] } })).toMatchObject({ gate: "policy", files: ["src/add.js"] });
+});
+
 test("kernel.js stays small and imports nothing from outside the repo", () => {
   const src = readFileSync(join(import.meta.dir, "../cli/kernel.js"), "utf8");
   expect(src.split("\n").length).toBeLessThan(260);
-  expect([...src.matchAll(/^import .* from "([^"]+)"/gm)].map((m) => m[1])).toEqual(["./decide.js", "./runtime.js"]);
+  expect([...src.matchAll(/^import .* from "([^"]+)"/gm)].map((m) => m[1])).toEqual(["./contract.js", "./decide.js", "./runtime.js"]);
 });
 
 // --- scope ---------------------------------------------------------------------------------------------------------------

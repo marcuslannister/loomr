@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "critical": [
+    "cli/guard.js",
+    "cli/policy.js",
+    "cli/kernel.js",
+    "scripts/harness.sh",
+    "install.sh",
+    ".loomr/contract.json"
+  ],
+  "check": "./scripts/harness.sh check",
+  "deliver": "./scripts/harness.sh ship --merge \"$LOOMR_BRANCH\" --retire",
+  "probe": null
+}

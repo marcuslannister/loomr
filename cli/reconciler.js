@@ -1,21 +1,34 @@
 // Autonomous delivery: a level-triggered reconciler. It keeps no state: every tick folds the feed, compares it with the live
-// terminals, and takes at most one step toward "every ready goal is shipped". Run it as often as you like, from anywhere; a
+// terminals, and takes at most one step toward "every ready goal is verified". Run it as often as you like, from anywhere; a
 // crash between two writes leaves a state the next tick continues from.
+// Every step lowers one goal's energy (energyOf): 4 open, 3 candidate, 2 proven, 1 delivered, 0 verified. How a repo checks,
+// delivers and probes is its own .loomr/contract.json, read from its main; a repo without one gets no such step.
 // Tiers, set on the intent: L0 launches one model, L1 several at once and the first proven one wins, L2 never launches and
-// waits for a human. A branch merges only with a proof from cli/kernel.js, and a tick never pushes.
+// waits for a human. An L0 goal that already failed once launches as L1. A branch is delivered only with a proof from cli/kernel.js.
 // Two callers: loomr auto tick takes one step in the repo it runs in; serve ticks every repo with an unfinished goal.
-import { closeSync, mkdirSync, openSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { readEvents, appendEvent, makeEvent, externalize, fullBody, foldThreads, sameHead, tryLock, decisionOf, oneLine, clip, Exit, LEAD_ROLE, DEFAULT_FILE } from "./feed.js";
 import { AUTO_DEFAULTS, readAutoSettings } from "./config.js";
+import { contractCommand, loadContract, runContract } from "./contract.js";
 import { verifyCandidate } from "./kernel.js";
 import { RUNTIMES, makeRuntime, runtimeOf, spawnExec } from "./runtime.js";
 
-export const BREAKER = 2; // consecutive failed ships that stop a repo
+export const BREAKER = 2; // consecutive failed deliveries or probes that stop a repo
 const AUTHOR = "loomr-auto", BASE = "main";
-const ALIVE = new Set(["running", "candidate", "proven"]);
-const shipped = (goal) => goal.attempts.some((a) => a.status === "shipped");
+const ALIVE = new Set(["running", "candidate", "proven", "delivered"]);
+const CONTRACTED = new Set(["launch", "verify_proof", "ship", "probe"]); // the steps that need the repo's contract
+const has = (goal, status) => Boolean(goal?.attempts?.some((a) => a.status === status));
+// Done: shipped by a tick, or verified by more than the deliver command's own word. While a probe is still to pass, a verify
+// that command wrote does not count.
+export const confirmed = (thread, goal) => has(goal, "shipped") || (Boolean(thread?.verified) && !has(goal, "delivered"));
+// How far a goal is from done. 0 verified, 1 delivered but its probe has not passed, 2 proven, 3 a candidate commit, 4 open.
+export function energyOf(thread, autoEntry, contract) {
+  if (confirmed(thread, autoEntry)) return 0;
+  if (has(autoEntry, "delivered")) return contract && !contract.probe ? 0 : 1;
+  return has(autoEntry, "proven") ? 2 : has(autoEntry, "candidate") ? 3 : 4;
+}
 const aliveOf = (goal) => goal.attempts.filter((a) => ALIVE.has(a.status));
 const bare = (t) => String(t ?? "").replace(/^hc:/, "");
 // An L2 goal nobody has started. While it is BLOCKED, the question is the planned one ("may this start?"), not a worker's.
@@ -23,8 +36,9 @@ const unstartedL2 = (goal) => goal?.tier === "L2" && goal.attempts.every((a) => 
 
 // --- Projection ----------------------------------------------------------------------------------------------------------
 // {threads: Map id → goal, repos: Map repo → {paused, consecFailures}}. A goal is a thread whose intent carries a tier; no
-// other thread is ever touched. Attempt status: running → candidate (passing evidence) → proven (kernel proof) → shipped, or
-// failed (its terminal died), rejected (a kernel gate), cancelled (another attempt won). retired: from before a resume.
+// other thread is ever touched. Attempt status: running → candidate (passing evidence) → proven (kernel proof) → delivered (only
+// when the contract has a probe) → shipped, or failed (its terminal died), rejected (a gate), cancelled (another attempt won).
+// retired: from before a resume.
 export function foldAutoState(events) {
   const threads = new Map(), repos = new Map();
   const repoOf = (r) => { if (!repos.has(r)) repos.set(r, { paused: null, consecFailures: 0 }); return repos.get(r); };
@@ -53,6 +67,8 @@ export function foldAutoState(events) {
       // Whose: the attempt it names, else the one in its terminal, else the latest.
       const a = e.attempt ? named : goal.attempts.findLast((x) => e.terminal && bare(x.terminal) === bare(e.terminal)) ?? goal.attempts.at(-1);
       if (!a || a.status === "cancelled" || a.status === "shipped") continue;
+      // Delivered already: only a new commit after a failed probe (which left a reason) is another candidate.
+      if (a.status === "delivered" && !(a.reason && e.evidence.exit === 0 && !sameHead(e.evidence.head, a.proof.head))) continue;
       a.evidence = { head: e.evidence.head, cmd: e.evidence.cmd, exit: e.evidence.exit, ts: e.ts };
       if (e.evidence.exit === 0) { if (a.status !== "proven") Object.assign(a, { status: "candidate", reason: null, retired: false, seq }); }
       else if (ALIVE.has(a.status)) Object.assign(a, { status: "running", proof: null });
@@ -61,12 +77,15 @@ export function foldAutoState(events) {
       // One that never got a dispatch: its launch failed.
       if (named) Object.assign(named, end); else goal.attempts.push({ id: e.attempt ?? e.id, branch: null, worker: null, terminal: null, runtime: null, worktree: null, evidence: null, proof: null, retired: false, seq, ...end });
     } else if (e.kind === "attempt_cancel") { if (named) Object.assign(named, { status: "cancelled", reason: e.body }); }
-    else if (e.kind === "proof") { if (named) Object.assign(named, { status: "proven", proof: e.proof, seq }); }
-    else if (e.kind === "auto_ship_ok") { for (const a of goal.attempts) if (a.id === e.attempt) a.status = "shipped"; }
+    else if (e.kind === "proof") { if (named && !(named.status === "delivered" && sameHead(named.proof.head, e.proof.head))) Object.assign(named, { status: "proven", proof: e.proof, seq }); }
+    else if (e.kind === "auto_delivered") { if (named?.status === "proven") Object.assign(named, { status: "delivered", reason: null }); }
+    else if (e.kind === "auto_ship_fail") { if (named?.status === "delivered") named.reason = e.body; }
+    else if (e.kind === "auto_ship_ok") { if (named) Object.assign(named, { status: "shipped", reason: null }); }
     else if (e.kind === "auto_hold") goal.held = { reason: e.body, ts: e.ts };
     else if (e.kind === "auto_resume") {
       Object.assign(goal, { held: null, parked: false });
-      // A fresh start: dead attempts no longer count, and a proof is earned again, since its branch may have been fixed.
+      // A fresh start: dead attempts no longer count, and a proof is earned again, since its branch may have been fixed. What was
+      // delivered stays so: its probe runs again.
       for (const a of goal.attempts) { if (a.status === "proven") Object.assign(a, { status: "candidate", proof: null }); if (!ALIVE.has(a.status)) a.retired = true; }
     } else if (e.kind === "blocked" && unstartedL2(goal)) goal.parked = true;
   }
@@ -90,7 +109,7 @@ export function stopReason(repo, threads, autoState) {
 export function planReconcile({ threads, autoState, liveTerminals, wipLimit = 2, repo = null, config }) {
   const byId = new Map(threads.map((t) => [t.thread, t])), live = liveTerminals === null ? null : liveTerminals instanceof Map ? liveTerminals : new Set(liveTerminals ?? []);
   const stops = new Map(), stop = (r) => { if (!stops.has(r)) stops.set(r, stopReason(r, threads, autoState)); return stops.get(r); };
-  const open = [...autoState.threads.values()].filter((g) => { const t = byId.get(g.thread); return t && (!repo || g.repo === repo) && !t.retired && !t.verified && !g.held && !shipped(g); });
+  const open = [...autoState.threads.values()].filter((g) => { const t = byId.get(g.thread); return t && (!repo || g.repo === repo) && !t.retired && !confirmed(t, g) && !g.held; });
   const goals = open.filter((g) => !stop(g.repo)).sort((a, b) => (a.created < b.created ? -1 : a.created > b.created ? 1 : a.seq - b.seq));
   const auto = goals.filter((g) => g.tier !== "L2");
 
@@ -100,6 +119,10 @@ export function planReconcile({ threads, autoState, liveTerminals, wipLimit = 2,
     // Every attempt is over and nobody wrote the hold: a tick died between the two events.
     const round = g.attempts.filter((a) => !a.retired);
     if (round.length && !aliveOf(g).length) return { action: "hold_exhausted", thread: g.thread };
+  }
+  for (const g of auto) {
+    const out = g.attempts.find((a) => a.status === "delivered");
+    if (out) return { action: "probe", thread: g.thread, attempt: out.id, proof: out.proof };
   }
   for (const g of auto) {
     const won = g.attempts.filter((a) => a.status === "proven").sort((a, b) => a.seq - b.seq)[0];
@@ -112,9 +135,11 @@ export function planReconcile({ threads, autoState, liveTerminals, wipLimit = 2,
   const running = (r) => auto.filter((g) => g.repo === r && aliveOf(g).length).length;
   for (const g of goals) {
     const t = byId.get(g.thread);
-    if (g.parked || t.blocked_kind || t.shell || g.attempts.some((a) => !a.retired) || running(g.repo) >= wipLimit || !(t.needs ?? []).every((id) => byId.get(id)?.verified)) continue;
+    if (g.parked || t.blocked_kind || t.shell || g.attempts.some((a) => !a.retired) || running(g.repo) >= wipLimit || !(t.needs ?? []).every((id) => confirmed(byId.get(id), autoState.threads.get(id)))) continue;
     if (g.tier === "L2") return { action: "park_l2", thread: g.thread };
-    if (live) return { action: "launch", thread: g.thread, models: resolvePortfolio(config, g.tier) };
+    // One model already got stuck here: the same one alone would sit in the same local optimum, so several race instead.
+    const stuck = g.tier === "L0" && (t.dead_ends?.length > 0 || has(g, "failed") || has(g, "rejected"));
+    if (live) return { action: "launch", thread: g.thread, models: resolvePortfolio(config, stuck ? "L1" : g.tier), ...(stuck ? { phase: "L0->L1" } : {}) };
   }
   const why = repo ? stop(repo) : null;
   return { action: "noop", ...(why ? { reason: why } : live ? {} : { reason: "the runtime did not list its terminals" }) };
@@ -133,12 +158,10 @@ export async function launchAttempt({ file, repoDir, thread, threads, attempt, a
   return { worker, terminal: started.id, runtime, worktree: tree.worktree, branch: tree.branch, accept };
 }
 export const closeAttempt = ({ attempt, env, exec }) => (attempt.terminal ? makeRuntime(attempt.runtime, { env, exec }).close(attempt.terminal) : { ok: true });
-// The merge queue's only command. It never carries --push or --ack-critical: publishing and critical changes stay human.
-export const shipCommand = ({ repoDir, repo, file, branch }) => ["env", "LOOMR_REPO=" + repo, "FEED_FILE=" + resolve(file), "bash", join(repoDir, "scripts/harness.sh"), "ship", "--merge", branch];
-export async function shipBranch({ exec, ...job }) {
-  const r = await exec(shipCommand(job));
-  return { ok: r.code === 0, note: r.code === 0 ? null : clip(oneLine(String(r.stderr || r.stdout)), 400) || "harness.sh exited " + r.code };
-}
+// What the contract's commands are told. The check runs a worker's code, so FEED_FILE is taken out of its environment.
+const contractVars = ({ repo, file, thread, branch, head }) => ({ FEED_FILE: file ? resolve(file) : null, LOOMR_REPO: repo, LOOMR_THREAD: thread, LOOMR_BRANCH: branch, LOOMR_HEAD: head });
+export const shipCommand = ({ repoDir, contract, ...job }) => contractCommand(repoDir, contract.deliver, contractVars(job));
+export const shipBranch = ({ repoDir, contract, exec, ...job }) => runContract(repoDir, contract.deliver, contractVars(job), exec);
 
 // Set of the live terminals on every runtime these attempts use, or null when one of them does not answer: an outage must
 // not read as "every worker died".
@@ -197,9 +220,15 @@ export async function runReconcileTick({ file = DEFAULT_FILE, repo = null, repoD
     const { threads, autoState, step } = await plan();
     if (step.action === "noop") return step;
     if (dirRepo !== repo) throw new Exit(2, dir ? dir + " is the repo " + dirRepo + ", not " + repo : "auto tick needs the checkout of " + repo);
+    let contract = null;
+    if (CONTRACTED.has(step.action)) {
+      const read = await loadContract(dir, { ref: BASE, exec });
+      if (!read.ok) throw new Exit(1, "cannot " + step.action + " " + step.thread + " in " + repo + ": " + read.error);
+      contract = read.contract;
+    }
     if (step.action === "ship" && handoffFn) { await handoffFn({ file, repo, repoDir: dir, env }); return { ...step, handed_off: true }; }
     const t = threads.find((x) => x.thread === step.thread), goal = autoState.threads.get(step.thread), attempt = goal.attempts.find((a) => a.id === step.attempt);
-    const ctx = { file, env, exec, t, goal, attempt, load, dir, repo, threads, decideFn, shipFn, launchFn, cancelFn };
+    const ctx = { file, env, exec, t, goal, attempt, load, dir, repo, threads, contract, decideFn, shipFn, launchFn, cancelFn };
     ctx.write = async (build) => (await appendEvent(file, null, async (events) => makeEvent({ author: AUTHOR, role: "system", terminal: env.FEED_TERMINAL || env.HC_TERMINAL_ID || null, thread: t.thread, repo: t.repo, ...(await externalize(file, typeof build === "function" ? await build(events) : build)) }))).event;
     try { return { ...step, ...(await STEPS[step.action](ctx, step)) }; }
     catch (e) { if (e instanceof Moved) return { action: "noop", reason: e.message }; throw e; }
@@ -255,27 +284,26 @@ const STEPS = {
     // The proof is for one commit. A branch that moved since goes back to the kernel instead of into main.
     const tip = await c.exec(["git", "-C", c.dir, "rev-parse", "--verify", "--quiet", "refs/heads/" + proof.branch]).catch(() => null);
     if (tip?.code === 0 && tip.stdout.trim() && tip.stdout.trim() !== proof.head) return { action: "verify_proof", proof: undefined, ...(await STEPS.verify_proof(c)) };
-    const r = await Promise.resolve().then(() => c.shipFn({ repoDir: c.dir, repo: c.repo, file: c.file, branch: proof.branch, proof, env: c.env, exec: c.exec })).catch((e) => ({ ok: false, note: String(e?.message ?? e) }));
-    if (!r?.ok) {
-      const reason = "ship of " + proof.branch + " is RED: " + (r?.note || "no reason given");
-      await c.write({ kind: "auto_ship_fail", attempt: c.attempt.id, body: reason });
-      const open = (await c.load()).autoState.repos.get(c.t.repo).consecFailures >= BREAKER;
-      return { ok: false, ...(await hold(c, reason)), circuit: open ? "open" : "closed" };
-    }
-    const cancelled = await cancelSiblings(c);
-    // A losing attempt's later evidence may have moved the thread's head; the proof puts the winner's back before the verify.
-    if (!sameHead((await c.load()).threads.find((x) => x.thread === c.t.thread).evidence_head, proof.head)) await writeProof(c, proof);
-    await c.write({ kind: "verify", thread: null, evidence: { cmd: "scripts/harness.sh ship", exit: 0, head: proof.head, summary: "auto-shipped " + c.t.thread } });
-    // Last: until it is written the attempt stays proven, so after a crash the next tick ships again, and that merge is a no-op.
-    await c.write({ kind: "auto_ship_ok", attempt: c.attempt.id, body: "shipped " + proof.branch + " at " + proof.head.slice(0, 7) });
-    return { ok: true, cancelled, retired: await retireWinner(c) };
+    await restoreHead(c, proof); // the deliver command may verify the thread itself
+    const r = await Promise.resolve().then(() => c.shipFn({ ...jobOf(c, proof), repoDir: c.dir, contract: c.contract, proof, env: c.env, exec: c.exec })).catch((e) => ({ ok: false, note: String(e?.message ?? e) }));
+    if (!r?.ok) return red(c, "ship of " + proof.branch + " is RED: " + (r?.note || "no reason given"));
+    if (!c.contract.probe) return confirm(c, proof, c.contract.deliver);
+    // Until this is written the attempt stays proven, so after a crash the next tick delivers again, and that is a no-op.
+    await c.write({ kind: "auto_delivered", attempt: c.attempt.id, evidence: { cmd: c.contract.deliver, exit: 0, head: proof.head, summary: null }, body: "delivered " + proof.branch + " at " + proof.head.slice(0, 7) + ", not probed yet" });
+    return { ok: true, delivered: true };
+  },
+  async probe(c, { proof }) {
+    // A contract that lost its probe since the delivery has nothing left to ask.
+    const { probe, deliver } = c.contract, r = probe ? await runContract(c.dir, probe, contractVars(jobOf(c, proof)), c.exec) : { ok: true };
+    return r.ok ? confirm(c, proof, probe ?? deliver) : red(c, "probe of " + proof.branch + " is RED: " + r.note);
   },
   async verify_proof(c) {
     const { slugOf } = await import("./launch.js"), settings = c.decideFn ? null : await decisionOf(c.env), { decide } = await import("./decide.js");
     const branch = c.attempt.branch ?? (c.attempt.worktree ? "wt/" + slugOf(c.t.thread) : null);
     const thread = { thread: c.t.thread, title: c.t.title, owns: c.goal.owns ?? undefined, body: await fullBody(c.file, c.goal.intent) };
-    const v = !branch ? { ok: false, gate: "git", reason: "the attempt names no branch" }
-      : await verifyCandidate({ repoDir: c.dir, baseRef: BASE, branch, thread, env: c.env, exec: c.exec, decideFn: c.decideFn ?? (settings.active ? (req) => decide(req, { env: c.env, settings }) : undefined) });
+    let v = !branch ? { ok: false, gate: "git", reason: "the attempt names no branch" }
+      : await verifyCandidate({ repoDir: c.dir, baseRef: BASE, branch, thread, contract: c.contract, env: c.env, exec: c.exec, decideFn: c.decideFn ?? (settings.active ? (req) => decide(req, { env: c.env, settings }) : undefined) });
+    if (v.ok) v = await checkCandidate(c, v);
     if (!v.ok) {
       await c.write({ kind: "attempt_fail", attempt: c.attempt.id, gate: v.gate, body: v.gate + " gate: " + v.reason });
       return { ok: false, gate: v.gate, reason: v.reason, ...(await settle(c)) };
@@ -313,7 +341,38 @@ const STEPS = {
   },
 };
 
-const writeProof = (c, proof) => c.write({ kind: "proof", attempt: c.attempt.id, proof, evidence: { cmd: "loomr kernel", exit: 0, head: proof.head, summary: proof.tier + " tier, " + proof.changedFiles.length + " files inside OWNS, tests intact" }, body: "kernel proof for " + proof.branch + " at " + proof.head.slice(0, 7) });
+const jobOf = (c, proof) => ({ repo: c.repo, file: c.file, thread: c.t.thread, branch: proof.branch, head: proof.head });
+
+// The contract's check, in the branch's own worktree. It must hold exactly the commit the proof is for: an uncommitted file
+// there could be what makes the check pass.
+async function checkCandidate(c, v) {
+  const { branch, head } = v.proof, dir = c.attempt.worktree, no = (reason) => ({ ok: false, gate: "check", reason });
+  if (!dir || !existsSync(dir)) return no("no worktree of " + branch + " to run it in");
+  const git = async (...args) => { const r = await c.exec(["git", "-C", dir, ...args]); return r.code === 0 ? String(r.stdout).trim() : null; };
+  if ((await git("rev-parse", "HEAD")) !== head) return no("the worktree " + dir + " is not at " + head.slice(0, 7));
+  const dirty = await git("status", "--porcelain");
+  if (dirty !== "") return no("uncommitted changes in " + dir + ": " + (dirty === null ? "git status failed" : clip(oneLine(dirty), 200)));
+  const r = await runContract(dir, c.contract.check, contractVars({ ...jobOf(c, v.proof), file: null }), c.exec);
+  return r.ok ? v : no(r.note);
+}
+
+// The end of a goal: the verify its dependents wait for. auto_ship_ok goes last, so a crash before it repeats the last step.
+async function confirm(c, proof, cmd) {
+  const cancelled = await cancelSiblings(c);
+  await restoreHead(c, proof);
+  if (!(await threadOf(c)).verified) await c.write({ kind: "verify", thread: null, evidence: { cmd, exit: 0, head: proof.head, summary: "auto-shipped " + c.t.thread } });
+  await c.write({ kind: "auto_ship_ok", attempt: c.attempt.id, body: "shipped " + proof.branch + " at " + proof.head.slice(0, 7) });
+  return { ok: true, cancelled, retired: await retireWinner(c) };
+}
+async function red(c, reason) {
+  await c.write({ kind: "auto_ship_fail", attempt: c.attempt.id, body: reason });
+  const open = (await c.load()).autoState.repos.get(c.t.repo).consecFailures >= BREAKER;
+  return { ok: false, ...(await hold(c, reason)), circuit: open ? "open" : "closed" };
+}
+const threadOf = async (c) => (await c.load()).threads.find((x) => x.thread === c.t.thread);
+// A losing attempt's later evidence may have moved the thread's head; the proof puts the winner's back before a verify.
+async function restoreHead(c, proof) { if (!sameHead((await threadOf(c)).evidence_head, proof.head)) await writeProof(c, proof); }
+const writeProof = (c, proof) => c.write({ kind: "proof", attempt: c.attempt.id, proof, evidence: { cmd: "loomr kernel", exit: 0, head: proof.head, summary: proof.tier + " tier, " + proof.changedFiles.length + " files inside OWNS, tests intact, check passed" }, body: "kernel proof for " + proof.branch + " at " + proof.head.slice(0, 7) });
 
 // Cancel-on-Win: every other attempt still going loses its terminal. Its worktree stays until someone retires it.
 async function cancelSiblings(c) {
@@ -347,27 +406,30 @@ async function retireWinner(c) {
 }
 
 // --- Status --------------------------------------------------------------------------------------------------------------
-const openGoals = (threads, autoState) => { const byId = new Map(threads.map((t) => [t.thread, t])); return [...autoState.threads.values()].filter((g) => { const t = byId.get(g.thread); return !t.retired && !t.verified && !shipped(g); }); };
-// [{repo, stopped, paused, consecFailures, wip, limit, next, goals}] for one repo, or every repo with an unfinished goal.
+const openGoals = (threads, autoState) => { const byId = new Map(threads.map((t) => [t.thread, t])); return [...autoState.threads.values()].filter((g) => { const t = byId.get(g.thread); return !t.retired && !confirmed(t, g); }); };
+// [{repo, stopped, paused, consecFailures, contract, wip, limit, next, goals}] for one repo, or every repo with a goal. Each goal
+// has its energy; a verified one is listed at 0. contract: {ok, ...} as main has it, or null with no open goal or no checkout.
 export async function autoStatus({ file = DEFAULT_FILE, repo = null, env = process.env, exec = spawnExec } = {}) {
   const config = readAutoSettings(env), events = await readEvents(file), threads = foldThreads(events), autoState = foldAutoState(events), liveTerminals = await liveOf(autoState, env, exec);
-  const byId = new Map(threads.map((t) => [t.thread, t])), goals = openGoals(threads, autoState);
-  const stateOf = (g) => { const t = byId.get(g.thread), alive = aliveOf(g); return g.held ? "held" : t.blocked_kind && unstartedL2(g) ? "parked" : t.blocked_kind ? "blocked" : ["proven", "candidate", "running"].find((s) => alive.some((a) => a.status === s)) ?? (g.parked ? "parked" : t.needs.every((id) => byId.get(id)?.verified) ? "ready" : "waiting"); };
+  const byId = new Map(threads.map((t) => [t.thread, t])), open = new Set(openGoals(threads, autoState)), goals = [...autoState.threads.values()].filter((g) => !byId.get(g.thread).retired);
+  const met = (id) => confirmed(byId.get(id), autoState.threads.get(id));
+  const stateOf = (g) => { const t = byId.get(g.thread), alive = aliveOf(g); return !open.has(g) ? "verified" : g.held ? "held" : t.blocked_kind && unstartedL2(g) ? "parked" : t.blocked_kind ? "blocked" : ["delivered", "proven", "candidate", "running"].find((s) => alive.some((a) => a.status === s)) ?? (g.parked ? "parked" : t.needs.every(met) ? "ready" : "waiting"); };
   const repos = repo ? [repo] : [...new Set([...goals.map((g) => g.repo), ...[...autoState.repos].filter(([, r]) => r.paused || r.consecFailures).map(([r]) => r)])].sort();
-  return repos.map((r) => {
-    const own = goals.filter((g) => g.repo === r), state = autoState.repos.get(r) ?? { paused: null, consecFailures: 0 };
+  return Promise.all(repos.map(async (r) => {
+    const own = goals.filter((g) => g.repo === r), dir = own.some((g) => open.has(g)) ? await findCheckout({ repo: r, threads, env, exec }) : null, contract = dir ? await loadContract(dir, { ref: BASE, exec }) : null, state = autoState.repos.get(r) ?? { paused: null, consecFailures: 0 };
     return {
-      repo: r, stopped: stopReason(r, threads, autoState), ...state, wip: own.filter((g) => g.tier !== "L2" && !g.held && aliveOf(g).length).length, limit: config.wip,
+      repo: r, stopped: stopReason(r, threads, autoState), ...state, contract, wip: own.filter((g) => open.has(g) && g.tier !== "L2" && !g.held && aliveOf(g).length).length, limit: config.wip,
       next: planReconcile({ threads, autoState, liveTerminals, wipLimit: config.wip, repo: r, config }),
-      goals: own.map((g) => ({ thread: g.thread, title: g.title, tier: g.tier, owns: g.owns, state: stateOf(g), held: g.held, needs_open: byId.get(g.thread).needs.filter((id) => !byId.get(id)?.verified), attempts: g.attempts.map(({ seq, ...a }) => a) })),
+      goals: own.map((g) => ({ thread: g.thread, title: g.title, tier: g.tier, owns: g.owns, energy: energyOf(byId.get(g.thread), g, contract?.contract), state: stateOf(g), held: g.held, needs_open: byId.get(g.thread).needs.filter((id) => !met(id)), attempts: g.attempts.map(({ seq, ...a }) => a) })),
     };
-  });
+  }));
 }
 
 const modelName = ({ agent, model }) => agent + (model ? ":" + model : "");
 export function formatTick(r) {
   const head = [r.dryRun ? "would" : null, r.action, r.thread, r.attempt].filter(Boolean).join(" ");
   return [head + (r.ok === undefined ? "" : r.ok ? " ok" : " refused") + (r.reason ? " · " + r.reason : ""),
+    ...(r.phase ? ["  phase " + r.phase + ": one model already failed here"] : []),
     ...(r.dryRun && r.models ? ["  models " + r.models.map(modelName).join(", ")] : []),
     ...(r.launched ?? []).map((l) => "  launched " + l.attempt + " " + modelName(l) + " " + l.terminal + " on " + l.branch),
     ...(r.failed ?? []).map((f) => "  failed " + f.attempt + " " + modelName(f) + ": " + f.error),
@@ -379,7 +441,7 @@ export function formatTick(r) {
 export function formatAutoStatus(rows) {
   if (!rows.length) return "no autonomous goals: loomr post --auto posts one\n";
   return rows.map((r) => [
-    r.repo + " · " + (r.stopped ?? "running") + " · wip " + r.wip + "/" + r.limit + " · next " + [r.next.action, r.next.thread, r.next.attempt].filter(Boolean).join(" "),
-    ...r.goals.map((g) => "  " + [g.thread, g.tier, g.state, g.needs_open.length && "needs:" + g.needs_open.join(","), ...g.attempts.filter((a) => !a.retired).map((a) => a.id + ":" + a.status + (a.terminal ? "@" + a.terminal : "")), clip(g.title, 40), g.held && "held: " + clip(g.held.reason, 80)].filter(Boolean).join(" ")),
+    r.repo + " · " + (r.stopped ?? "running") + " · wip " + r.wip + "/" + r.limit + " · next " + [r.next.action, r.next.thread, r.next.attempt].filter(Boolean).join(" ") + (r.contract?.ok === false ? " · " + r.contract.error : ""),
+    ...r.goals.map((g) => "  " + [g.thread, g.tier, "E" + g.energy, g.state, g.needs_open.length && "needs:" + g.needs_open.join(","), ...g.attempts.filter((a) => !a.retired).map((a) => a.id + ":" + a.status + (a.terminal ? "@" + a.terminal : "")), clip(g.title, 40), g.held && "held: " + clip(g.held.reason, 80)].filter(Boolean).join(" ")),
   ].join("\n")).join("\n") + "\n";
 }
