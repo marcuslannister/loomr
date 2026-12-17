@@ -4,6 +4,7 @@
     "cli/guard.js",
     "cli/policy.js",
     "cli/kernel.js",
+    "cli/contract.js",
     "scripts/harness.sh",
     "install.sh",
     ".loomr/contract.json"

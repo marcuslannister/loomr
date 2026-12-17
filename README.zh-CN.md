@@ -226,7 +226,7 @@ Policy as Code：`ship` 按改动涉及的路径决定过哪道闸，判定用�
 | --- | --- | --- |
 | `docs` | 只有根目录 `*.md`、`docs/` 或 `preview.png` | 快速门禁：public-surface 测试 |
 | `standard` | 其他改动 | 完整 `check` |
-| `critical` | `cli/guard.js`、`cli/policy.js`、`scripts/harness.sh`、`install.sh` | 完整 `check`，并由人审过后传 `--ack-critical` |
+| `critical` | `cli/guard.js`、`cli/policy.js`、`cli/kernel.js`、`cli/contract.js`、`scripts/harness.sh`、`install.sh`、`.loomr/contract.json` | 完整 `check`，并由人审过后传 `--ack-critical` |
 
 路径规则是下限。配置了可选的决策模型时，它只能把 `standard` 升为 `critical`，不能降档。
 
@@ -240,12 +240,15 @@ Policy as Code：`ship` 按改动涉及的路径决定过哪道闸，判定用�
 
 可信部分刻意做得很小（最小可信计算基，Minimal TCB）：分支能不能合并，只由 `cli/kernel.js` 判定。它只读 git 和目标用 `--owns` 声明的路径，从不采信 worker 的说法；碰到关键路径、超出声明范围的改动或被削弱的测试，一律拒绝。之后的合并走同一道 `ship` 门禁，并且从不 push。worker 提出问题，或连续两次 ship 失败，整个仓库都会停下。
 
+接入其他仓库时，在该仓库里运行 `loomr init`，审阅 `.loomr/contract.json`（关键路径以及 check、deliver、probe 命令），再提交到 `main`。
+
 ## 常用命令
 
 这些命令大多由 Lead 和 worker 替你执行。它们就是普通的 CLI 命令，你也可以自己跑。
 
 | 命令 | 作用 |
 | --- | --- |
+| `loomr init` | 按技术栈为当前仓库生成 `.loomr/contract.json`（`--dir <path>`、`--force`）；审阅后提交到 `main` |
 | `loomr lead` | 在当前目录启动仓库的 Lead（`--agent agy\|claude\|codex\|pi`、`--model <m>`、`--name <label>`） |
 | `loomr ls` | 列出线程，blocked 优先；`--all` 连已退役的一起列 |
 | `loomr show <T>` | 线程状态、死路与事件链；`--since <cursor>` 只看新增 |

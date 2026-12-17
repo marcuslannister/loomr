@@ -226,7 +226,7 @@ Policy as Code: `ship` picks its gate from the paths a change touches, using `cl
 | --- | --- | --- |
 | `docs` | only root `*.md`, `docs/` or `preview.png` | fast gate: the public-surface test |
 | `standard` | anything else | the full `check` |
-| `critical` | `cli/guard.js`, `cli/policy.js`, `scripts/harness.sh`, `install.sh` | the full `check`, and a human review passed as `--ack-critical` |
+| `critical` | `cli/guard.js`, `cli/policy.js`, `cli/kernel.js`, `cli/contract.js`, `scripts/harness.sh`, `install.sh`, `.loomr/contract.json` | the full `check`, and a human review passed as `--ack-critical` |
 
 The path rules are a floor. With the optional decision model configured, it can only raise `standard` to `critical`, never lower a tier.
 
@@ -240,12 +240,15 @@ Bounded auto-advance: a goal posted with `--auto` moves on its own while `loomr 
 
 The trusted part is deliberately small (a Minimal TCB): `cli/kernel.js` alone decides whether a branch may merge. It reads git and the goal's declared `--owns` paths, never a worker's claim, and refuses critical paths, changes outside that scope and weakened tests. The merge then goes through the same `ship` gate and is never pushed. A question from a worker, or two failed ships in a row, stops the whole repo.
 
+To onboard another repo, run `loomr init` in it, review `.loomr/contract.json` (its critical paths and check, deliver and probe commands) and commit it to `main`.
+
 ## Everyday commands
 
 The Lead and its workers run most of these for you. They are plain CLI commands, so you can run them too.
 
 | Command | What it does |
 | --- | --- |
+| `loomr init` | write `.loomr/contract.json` for this repo from its stack (`--dir <path>`, `--force`); review it and commit it to `main` |
 | `loomr lead` | start the repo's Lead here (`--agent agy\|claude\|codex\|pi`, `--model <m>`, `--name <label>`) |
 | `loomr ls` | list threads, blocked first; `--all` adds retired ones |
 | `loomr show <T>` | a thread's status, dead ends and event chain; `--since <cursor>` for only what is new |

@@ -85,11 +85,11 @@ test("a regex with quotes or slashes in it does not throw the scanner off", () =
 });
 
 // --- policy --------------------------------------------------------------------------------------------------------------
-test("loomr's own contract guards cli/policy.js's critical paths, plus the kernel and the contract", () => {
-  expect([...CRITICAL].sort()).toEqual([...policy.CRITICAL, "cli/kernel.js", CONTRACT_PATH].sort());
+test("loomr's own contract guards cli/policy.js's critical paths, the whole TCB", () => {
+  expect(CRITICAL).toEqual(policy.CRITICAL);
+  for (const f of ["cli/contract.js", "cli/kernel.js", CONTRACT_PATH]) expect([f, classifyPaths([f], CRITICAL)]).toEqual([f, "critical"]);
   expect(DOCS.map(String)).toEqual(policy.DOCS.map(String));
   for (const files of [[], ["README.md"], ["docs/a.png", "AGENT.md"], ["README.md", "cli/feed.js"], ["install.sh"], ["web/README.md"], ["cli/guard.js", "docs/a.md"]]) expect([files, classifyPaths(files, CRITICAL)]).toEqual([files, policy.classifyFiles(files)]);
-  expect(classifyPaths(["cli/kernel.js"], CRITICAL)).toBe("critical");
 });
 
 test("a critical path never gets a proof, the kernel's own file included, whatever the thread owns", async () => {

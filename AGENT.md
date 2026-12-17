@@ -43,6 +43,7 @@ These are the rules the code does not show. For commands and flags, run `loomr -
 | `cli/guard.js` | Hooks for Claude, AGY and Codex: Lead edit guard, `hc send` envelope, stop and brief |
 | `cli/orch.js`, `cli/orch-bridge.js`, `cli/config.js` | `loomr lead`, the bridge to a live Lead, agent and model choice |
 | `cli/serve.js`, `cli/chat.js`, `cli/notify-queue.js` | `loomr serve` HTTP API and SSE, the web Chat process, queued Lead notices |
+| `cli/contract.js`, `.loomr/contract.json` | The per-repo contract is the SSOT for critical paths and the check, deliver and probe commands, read from `main`; `loomr init` writes it |
 | `cli/search.js` | `search` ranking, no I/O |
 | `cli/outline.js` | One outline per workspace, `outlines/<repo>.md`: read, add, queue |
 | `cli/policy.js`, `cli/decide.js` | Ship tier (docs, standard, critical) from the changed paths; the optional decision model |

@@ -21,6 +21,13 @@ test("classifyFiles: the guard, the harness and the installer are critical, alon
   }
 });
 
+test("classifyFiles: the merge judge, the contract reader and the contract are critical", () => {
+  for (const f of ["cli/kernel.js", "cli/contract.js", ".loomr/contract.json"]) {
+    expect([f, classifyFiles([f])]).toEqual([f, "critical"]);
+    expect([f, classifyFiles(["README.md", "cli/feed.js", f])]).toEqual([f, "critical"]);
+  }
+});
+
 test("classifyFiles: docs mixed with code is standard; near misses are not docs or critical", () => {
   expect(classifyFiles(["README.md", "cli/feed.js"])).toBe("standard");
   for (const f of ["cli/feed.js", "cli/launch.js", "skills/loomr/SKILL.md", "web/README.md", "mods/x/preview.png", "scripts/harness.sh.bak", "tests/guard.test.js", "docsx/a.md", "README.mdx"])
