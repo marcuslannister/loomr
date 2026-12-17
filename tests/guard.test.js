@@ -298,7 +298,8 @@ test("stop: the plan is the one of the lead's own repo; with no autonomous goal 
 test("compiled binary: non-lead pass path median < 15ms", async () => {
   const b = box();
   const bin = join(b.home, "loomr");
-  const built = Bun.spawnSync(["bun", "build", "--compile", "--minify", "--bytecode", join(import.meta.dir, "../cli/feed.js"), "--outfile", bin]);
+  // cwd: with a read-only bun (Homebrew), --compile leaves a clone of bun in its cwd.
+  const built = Bun.spawnSync(["bun", "build", "--compile", "--minify", "--bytecode", join(import.meta.dir, "../cli/feed.js"), "--outfile", bin], { cwd: b.home });
   expect(built.exitCode).toBe(0);
   const input = Buffer.from(call(b, ...edits(b)[0]));
   const env = { HOME: b.home, FEED_FILE: b.feed, PATH: process.env.PATH };
