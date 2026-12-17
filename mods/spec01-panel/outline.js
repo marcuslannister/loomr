@@ -3,7 +3,7 @@
 // promoted: null|{repo, terminal, sentAt, mode} }. A node's children are the nodes right after it that sit deeper.
 // promoted is the server's strikethrough (a tombstone): no edit here changes its text, moves it or indents it; it can still
 // fold and be deleted. queued and promoted are the server's marks: a save never sends them, a read lends them back.
-// Every edit takes nodes and returns { nodes } or null when it changes nothing. The I/O helpers take the host's exec, so a
+// Every edit takes nodes and returns { nodes, focus } or null when it changes nothing. The I/O helpers take the host's exec, so a
 // test hands in a fake one; the panel never writes an outline file itself, only through loomr serve (its lock, its WORM rules).
 import { stateDir, firstLine, isPending, threadState } from "./panel.js";
 
@@ -83,38 +83,51 @@ export function breadcrumbs(nodes, rootId, { max = 28 } = {}) {
 }
 
 // ── Edits ───────────────────────────────────────────────────────────────────────────────────────────────────────
+// The same outliner semantics as web/src/outline-model.js. Every edit returns { nodes, focus: { id, caret } } (caret: a
+// UTF-16 offset, "end", or null for where it already is) or null when it changes nothing, so an undo step is a real change.
 const put = (nodes, i, patch) => nodes.map((n, k) => (k === i ? { ...n, ...patch } : n));
 const shift = (block, by) => block.map((n) => ({ ...n, depth: n.depth + by }));
-const oneLine = (t) => String(t ?? "").replace(/\s*[\r\n]+\s*/g, " ").trim();
+export function nextSibling(nodes, i) { const e = subtreeEnd(nodes, i); return e < nodes.length && nodes[e].depth === nodes[i].depth ? e : -1; }
 
+// A line holds one line: a pasted break becomes a space. Nothing is trimmed, so a space typed at the end stays.
 export function setText(nodes, id, text) {
-  const i = indexOf(nodes, id), t = oneLine(text);
+  const i = indexOf(nodes, id), t = String(text ?? "").replace(/[\r\n]+/g, " ");
   if (i < 0 || nodes[i].promoted || nodes[i].text === t) return null;
-  return { nodes: put(nodes, i, { text: t }) };
+  return { nodes: put(nodes, i, { text: t }), focus: null };
 }
 
-// Quick capture: a new node at the end of the outline, or the last child of the hoisted root (which opens if folded).
-export function addNode(nodes, rootId, id, text) {
-  const t = oneLine(text);
-  if (!t) return null;
-  const r = rootId === null ? -1 : indexOf(nodes, rootId);
-  if (r < 0) return { nodes: [...nodes, blank(id, 0, { text: t })] };
-  const out = put(nodes, r, { collapsed: false });
-  out.splice(subtreeEnd(nodes, r), 0, blank(id, nodes[r].depth + 1, { text: t }));
-  return { nodes: out };
+// Enter. An empty last child steps out one level; at the very start of a non-empty node a blank line opens above it; else
+// the text after the caret moves to a new node: the first child when the node shows children, else the next sibling (after
+// its folded subtree). On a sent node nothing is split: a blank line opens after it (and its subtree) instead.
+export function split(nodes, id, caret, freshId, { floor = 0 } = {}) {
+  const i = indexOf(nodes, id);
+  if (i < 0) return null;
+  const n = nodes[i];
+  if (n.promoted) return insertAfter(nodes, id, freshId, { floor });
+  const at = Math.max(0, Math.min(caret ?? n.text.length, n.text.length));
+  if (!n.text && n.depth > floor && nextSibling(nodes, i) < 0 && !hasChildren(nodes, i)) return outdent(nodes, id, { floor });
+  if (at === 0 && n.text) {
+    const out = [...nodes];
+    out.splice(i, 0, blank(freshId, n.depth));
+    return { nodes: out, focus: { id, caret: 0 } };
+  }
+  const head = n.text.slice(0, at), tail = n.text.slice(at), kids = hasChildren(nodes, i) && !n.collapsed;
+  const out = put(nodes, i, { text: head });
+  out.splice(kids ? i + 1 : subtreeEnd(nodes, i), 0, blank(freshId, kids ? n.depth + 1 : n.depth, { text: tail }));
+  return { nodes: out, focus: { id: freshId, caret: 0 } };
 }
 
-// Indent: the node and its subtree go under the sibling above (which opens if folded). A sent node stays where it is.
+// Tab: the node and its subtree go under the sibling above (which opens if folded). A sent node stays where it is.
 export function indent(nodes, id) {
   const i = indexOf(nodes, id), p = i < 0 || nodes[i].promoted ? -1 : prevSibling(nodes, i);
   if (p < 0) return null;
   const end = subtreeEnd(nodes, i);
   const out = [...nodes.slice(0, i), ...shift(nodes.slice(i, end), 1), ...nodes.slice(end)];
   if (out[p].collapsed) out[p] = { ...out[p], collapsed: false };
-  return { nodes: out };
+  return { nodes: out, focus: { id, caret: null } };
 }
 
-// Outdent: the node and its subtree step out to follow their parent's subtree; the siblings after it stay with the parent.
+// Shift+Tab: the node and its subtree step out to follow their parent's subtree; the siblings after it stay with the parent.
 // Never above the floor (the hoisted root's first level).
 export function outdent(nodes, id, { floor = 0 } = {}) {
   const i = indexOf(nodes, id);
@@ -122,25 +135,124 @@ export function outdent(nodes, id, { floor = 0 } = {}) {
   const par = parentIndex(nodes, i), end = subtreeEnd(nodes, i);
   const block = shift(nodes.slice(i, end), -1), rest = [...nodes.slice(0, i), ...nodes.slice(end)];
   const at = subtreeEnd(rest, par);
-  return { nodes: [...rest.slice(0, at), ...block, ...rest.slice(at)] };
+  return { nodes: [...rest.slice(0, at), ...block, ...rest.slice(at)], focus: { id, caret: null } };
+}
+
+// Alt+Up / Down: the node and its subtree trade places with the sibling before / after. A sent node stays put.
+export function move(nodes, id, dir) {
+  const i = indexOf(nodes, id);
+  if (i < 0 || nodes[i].promoted) return null;
+  const end = subtreeEnd(nodes, i);
+  if (dir < 0) {
+    const s = prevSibling(nodes, i);
+    if (s < 0) return null;
+    return { nodes: [...nodes.slice(0, s), ...nodes.slice(i, end), ...nodes.slice(s, i), ...nodes.slice(end)], focus: { id, caret: null } };
+  }
+  const s = nextSibling(nodes, i);
+  if (s < 0) return null;
+  const sEnd = subtreeEnd(nodes, s);
+  return { nodes: [...nodes.slice(0, i), ...nodes.slice(s, sEnd), ...nodes.slice(i, end), ...nodes.slice(sEnd)], focus: { id, caret: null } };
+}
+
+// The line the keyboard goes to from a node on Up (dir -1) or Down (+1): the visible rows' next one that is not sent.
+export function neighbor(nodes, rootId, id, dir) {
+  const rows = visibleRows(nodes, rootId).filter((r) => editable(r.node) || r.node.id === id);
+  const pos = rows.findIndex((r) => r.node.id === id);
+  return pos < 0 ? null : rows[pos + dir]?.node.id ?? null;
+}
+
+// Backspace on an empty line: it goes, and the keyboard lands at the end of the line above that is not sent (or the start
+// of the one below, for the first). A line with children never goes this way.
+export function dropEmpty(nodes, id, { rootId = null } = {}) {
+  const i = indexOf(nodes, id);
+  if (i < 0 || nodes[i].promoted || nodes[i].text || hasChildren(nodes, i)) return null;
+  const up = neighbor(nodes, rootId, id, -1), down = up ? null : neighbor(nodes, rootId, id, 1);
+  return { nodes: [...nodes.slice(0, i), ...nodes.slice(i + 1)], focus: up ? { id: up, caret: "end" } : down ? { id: down, caret: 0 } : null };
+}
+
+// A new blank child of a node (it opens if folded): the first one, or after its last descendant.
+export function addChild(nodes, id, freshId, { last = false } = {}) {
+  const i = indexOf(nodes, id);
+  if (i < 0) return null;
+  const out = put(nodes, i, { collapsed: false });
+  out.splice(last ? subtreeEnd(nodes, i) : i + 1, 0, blank(freshId, nodes[i].depth + 1));
+  return { nodes: out, focus: { id: freshId, caret: 0 } };
+}
+// A blank line to write on right after a node and its subtree, at its depth (never above the floor): the only way to add a
+// line below a sent node, which is never touched. A blank editable line already there is reused (same: true).
+export function insertAfter(nodes, id, freshId, { floor = 0 } = {}) {
+  const i = indexOf(nodes, id);
+  if (i < 0) return null;
+  const depth = Math.max(floor, nodes[i].depth), end = subtreeEnd(nodes, i), next = nodes[end];
+  if (next && next.depth === depth && editable(next) && next.text === "") return { nodes, focus: { id: next.id, caret: 0 }, same: true };
+  const out = [...nodes];
+  out.splice(end, 0, blank(freshId, depth));
+  return { nodes: out, focus: { id: freshId, caret: 0 } };
+}
+
+// The visible row a list already ends on to write in: a blank editable line with nothing folded under it, else null.
+export function blankEnd(rows) {
+  const last = rows.at(-1);
+  return last && editable(last.node) && !last.node.text && !last.kids ? last : null;
+}
+// The blank line at the end of the outline (or of a hoisted root): the one the list already ends on (same: true, nothing
+// changes), so clicks on the empty end never stack blank lines.
+export function appendNode(nodes, rootId, freshId) {
+  const end = blankEnd(visibleRows(nodes, rootId));
+  if (end) return { nodes, focus: { id: end.node.id, caret: 0 }, same: true };
+  if (rootId !== null) return addChild(nodes, rootId, freshId, { last: true });
+  return { nodes: [...nodes, blank(freshId, 0)], focus: { id: freshId, caret: 0 } };
 }
 
 // Folding means something only for a node with children (a sent one too: unfold it to read what went out).
 export function setCollapsed(nodes, id, collapsed) {
   const i = indexOf(nodes, id);
   if (i < 0 || !hasChildren(nodes, i) || nodes[i].collapsed === collapsed) return null;
-  return { nodes: put(nodes, i, { collapsed }) };
+  return { nodes: put(nodes, i, { collapsed }), focus: { id, caret: null } };
 }
 
 // The node and its subtree go (a sent one too: tidying up). A deeper node right after is lifted so depth still steps up by
-// at most one.
-export function remove(nodes, id) {
+// at most one. The focus is the visible node above (or below, for the first).
+export function remove(nodes, id, { rootId = null } = {}) {
   const i = indexOf(nodes, id);
   if (i < 0) return null;
+  const rows = visibleRows(nodes, rootId), pos = rows.findIndex((r) => r.node.id === id);
+  const near = pos < 0 ? null : rows[pos - 1] ?? rows[pos + 1] ?? null;
   const out = [...nodes.slice(0, i), ...nodes.slice(subtreeEnd(nodes, i))];
   const at = i < out.length && i > 0 ? Math.min(out[i].depth, out[i - 1].depth + 1) : 0;
   if (i < out.length && out[i].depth > at) { const e = subtreeEnd(out, i); out.splice(i, e - i, ...shift(out.slice(i, e), at - out[i].depth)); }
-  return { nodes: out };
+  return { nodes: out, focus: near ? { id: near.node.id, caret: "end" } : null };
+}
+
+// ── Undo ────────────────────────────────────────────────────────────────────────────────────────────────────────
+// One stack pair per outline. A step holds the nodes and the caret from before an edit; typing in one node within
+// COALESCE_MS of the last keystroke extends the same step, so Cmd+Z takes back a burst of typing, not a letter.
+export const COALESCE_MS = 1200, HISTORY_MAX = 300;
+export const createHistory = () => ({ past: [], future: [] });
+export function record(h, before, { key = null, at = Date.now() } = {}) {
+  const last = h.past.at(-1);
+  if (key !== null && last && last.key === key && at - last.at < COALESCE_MS && !h.future.length) return { past: [...h.past.slice(0, -1), { ...last, at }], future: [] };
+  return { past: [...h.past, { nodes: before.nodes, focus: before.focus ?? null, key, at }].slice(-HISTORY_MAX), future: [] };
+}
+// The queue and sent marks (and a sent node's text) are the server's record of a handoff, not an edit: a step back keeps
+// the current ones; a node the step brings back shows unqueued until the server answers.
+const keepMarks = (nodes, current) => {
+  const now = new Map(current.map((n) => [n.id, n]));
+  return nodes.map((n) => {
+    const c = now.get(n.id);
+    if (!c) return { ...n, queued: null };
+    return { ...n, queued: c.queued, promoted: c.promoted, ...(c.promoted ? { text: c.text } : {}) };
+  });
+};
+export function undo(h, current) {
+  const step = h.past.at(-1);
+  if (!step) return null;
+  return { history: { past: h.past.slice(0, -1), future: [...h.future, { nodes: current.nodes, focus: current.focus ?? null, key: null, at: 0 }] }, nodes: keepMarks(step.nodes, current.nodes), focus: step.focus };
+}
+export function redo(h, current) {
+  const step = h.future.at(-1);
+  if (!step) return null;
+  return { history: { past: [...h.past, { nodes: current.nodes, focus: current.focus ?? null, key: null, at: 0 }], future: h.future.slice(0, -1) }, nodes: keepMarks(step.nodes, current.nodes), focus: step.focus };
 }
 
 // ── Reading ─────────────────────────────────────────────────────────────────────────────────────────────────────

@@ -3,7 +3,6 @@ name: lead
 description: "Make this session the repo's Loomr lead: set boundaries, dispatch, decide, verify, close out."
 disable-model-invocation: true
 ---
-
 # lead
 
 Own boundaries, decisions and acceptance. Workers own the rest. `--launch` sends this axis; paste it verbatim when you prompt a subagent:
@@ -17,6 +16,7 @@ Own boundaries, decisions and acceptance. Workers own the rest. `--launch` sends
 5. **Progressive disclosure.** Keep only conclusions in this context; workers produce every deliverable. Delegate research, source tracing or probing past 3 commands: a read-only subagent for local code, a worker for commands, `ssh` and live systems. Read L0 `brief` → L1 `show --since` → L2 `body`. After a large wave closes, write open requirements and conclusions to their threads, then suggest `/compact` or a fresh window to get back to low water: one cache miss re-bills the whole context.
 6. **Golden Path.** If the repo has a harness entry (such as `scripts/harness.sh check|ship`), it is the only default path for acceptance and close-out, versioned with the code. Trust its `GREEN`; never hand-assemble a substitute. On contract drift, Drift & Stop-the-line: fail fast, send a worker to fix the contract and its regression test, then rerun. Never bypass it. Contract Ratcheting: lock every pitfall into an executable contract with a test; when `verify` reports `ratchet: 2-strike triggered`, dispatch a lightweight worker with the brief from `loomr ratchet <T>` to lock a red-before-green test or lint check (test-only additions ship on the standard gate; the critical gate halts guard or harness edits for a human `--ack-critical`). Contract Pruning: drop an outdated rule only by changing contract and test in one commit.
 7. **`HEAD`-bound attestation.** Evidence holds only for the commit or file hash it names. Verify it on arrival: `verify --retire` if it passes, else a `decision` naming the failed criterion and the proof, with a `--dead-end` per failed path so it enters the thread's Tabu List. 2-round verification circuit breaker: after two failed rounds, stop re-dispatching; fix the criteria or boundaries in a `decision`, or raise `blocked`.
+8. **Bounded auto-advance.** `post --auto` hands a goal to the reconciler, which `loomr serve` ticks every 10 s: launch, check the branch, merge through the harness, never push. Use it only when acceptance is machine-checkable and `--owns` names every path the branch may change. `L0` (default) runs one worker; `L1` races several models and the first proven branch wins; `L2` never launches: it waits in the Inbox, holds up only the goals that need it, and once approved you `dispatch` it. When every attempt failed the goal is held: fix the cause, then `auto resume`. Any other `blocked` thread, a pause or 2 failed ships in a row stop the whole repo; `auto unpause` also closes that circuit. Critical paths are always refused: dispatch those yourself and ship them after a human review.
 
 ## Commands
 ```sh
@@ -24,6 +24,7 @@ loomr lead [--agent agy|claude|codex|pi] [--model <m>] [--dir <path>]   # starts
 loomr brief; loomr ls --ready|--stale; loomr prune --dry-run
 loomr post --repo <r> --title "<title>" [--parent <T>] [--needs <t1,t2>] --launch [--agent <a>] --model <m> --repo-dir <path> --body -
 loomr dispatch <T> --launch [--agent <a>] --model <m> --repo-dir <path>; loomr reparent <T> --parent <T2|none> "<reason>"
+loomr post --repo <r> --title "<title>" --auto --tier L0|L1|L2 --owns <p1,p2,...> --body -; loomr auto status|tick [--repo <r>]; loomr auto hold <T> --reason "<why>"; loomr auto resume <T>; loomr auto pause|unpause --repo <r>
 loomr reply <T> --kind decision --role lead [--dead-end "<tried X; failed because Y>"] "<ruling>"
 loomr verify --repo <r> --head <sha> --cmd "<acceptance command>" --exit 0 --summary "<outcome>" --retire   # file: --head <sha256> --file <path>
 loomr ratchet <T> [--repo-dir <path>] [--json]   # after a ratchet notice: dispatch its brief as a child thread

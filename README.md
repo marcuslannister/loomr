@@ -230,6 +230,16 @@ Policy as Code: `ship` picks its gate from the paths a change touches, using `cl
 
 The path rules are a floor. With the optional decision model configured, it can only raise `standard` to `critical`, never lower a tier.
 
+Bounded auto-advance: a goal posted with `--auto` moves on its own while `loomr serve` runs, as far as its tier allows.
+
+| Tier | Who starts it | What merges |
+| --- | --- | --- |
+| `L0` | Loomr, one worker | its branch, once proven |
+| `L1` | Loomr, several models at once | the first proven branch; the others are cancelled |
+| `L2` | you: it waits in the Inbox, and holds up only the goals that need it | nothing by itself |
+
+The trusted part is deliberately small (a Minimal TCB): `cli/kernel.js` alone decides whether a branch may merge. It reads git and the goal's declared `--owns` paths, never a worker's claim, and refuses critical paths, changes outside that scope and weakened tests. The merge then goes through the same `ship` gate and is never pushed. A question from a worker, or two failed ships in a row, stops the whole repo.
+
 ## Everyday commands
 
 The Lead and its workers run most of these for you. They are plain CLI commands, so you can run them too.
@@ -242,6 +252,9 @@ The Lead and its workers run most of these for you. They are plain CLI commands,
 | `loomr post --repo <r> --title "..." --launch --model <m>` | post a thread and start a worker in its own worktree |
 | `loomr reply <T> --kind evidence\|blocked` | hand in evidence (`--cmd "..." --exit 0 --head <sha>`) or ask for a decision (`--blocked-kind needs_input\|awaiting_approval --option A --option B`); `--dead-end "<tried X; failed because Y>"` records a failed path (not with `--kind reply`) |
 | `loomr verify --repo <r> --head <sha> --cmd "..." --exit 0 --retire` | record a check of that commit; a pass makes matching threads `VERIFIED`, and `--retire` reclaims their terminals and worktrees |
+| `loomr post --repo <r> --title "..." --auto --owns <p1,p2>` | post a goal that Loomr delivers by itself (`--tier L0\|L1\|L2`, `L0` by default) |
+| `loomr auto status` | the autonomous goals and the next step; `auto tick` takes that step now (`--dry-run` only names it) |
+| `loomr auto hold\|resume <T>` | stop one goal (`--reason "..."`) or let it go on; `auto pause\|unpause --repo <r>` does it for a whole repo |
 | `loomr ratchet <T>` | the 2-strike check on a thread, with a worker brief when it strikes (`--files <a,b>`, `--repo-dir <d>`) |
 | `loomr outline [read]` | print the workspace's outline (`--repo <r>`, `--json`) |
 | `loomr outline add <text>\|-` | append a note (`--repo <r>`); `--queue` marks it for the idle pull |

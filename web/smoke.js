@@ -35,7 +35,7 @@ const out = process.argv[2] ?? "/tmp/loomr-web-deliv-shots";
 mkdirSync(out, { recursive: true });
 
 // Every scene runs at once, in a process with a feed, servers and a browser of its own. LOOMR_SMOKE_SCENE=<name> runs one alone.
-const SCENES = ["desk", "scroll", "worker", "lead", "rename", "inbox", "threads", "sizes", "phone", "phoneBar", "offline", "deckPhone", "deck", "deckConfirm", "cards", "sends", "outline", "outlinePhone", "copy"];
+const SCENES = ["desk", "scroll", "worker", "lead", "rename", "inbox", "threads", "sizes", "phone", "phoneBar", "offline", "deckPhone", "deck", "deckConfirm", "cards", "sends", "outline", "outlinePhone", "copy", "slash"];
 const only = process.env.LOOMR_SMOKE_SCENE;
 const report = (checks) => {
   const failed = checks.filter(([, ok]) => !ok).length;
@@ -62,7 +62,13 @@ const env = { FEED_FILE: file, FEED_AUTHOR: "orch", FEED_TERMINAL: "t1", FEED_LI
 // The server reads liveness and runtime status from the hc fixture (no FEED_LIVE), so terminal_status reaches the page.
 const MODFEED = "/fake/flockbook-modfeed";
 const HERDR = join(dir, "herdr"), PASTE = join(HERDR, "flockbook", "paste");
-const { FEED_LIVE: _seedOnly, ...seedless } = env, serveEnv = { ...seedless, FLOCKBOOK_MODFEED: MODFEED, HERDR_HOME: HERDR };
+// The servers' HOME holds three Skills for the composer's "/" completion.
+const HOME = join(dir, "home");
+for (const [name, description] of [["in-your-own-words", "Restate the request before acting on it"], ["diagnosing-bugs", "A loop for hard bugs"], ["reframe", "Look at the problem again from the start"]]) {
+  mkdirSync(join(HOME, ".claude/skills", name), { recursive: true });
+  writeFileSync(join(HOME, ".claude/skills", name, "SKILL.md"), "---\nname: " + name + "\ndescription: " + description + "\n---\n");
+}
+const { FEED_LIVE: _seedOnly, ...seedless } = env, serveEnv = { ...seedless, HOME, FLOCKBOOK_MODFEED: MODFEED, HERDR_HOME: HERDR };
 // A real PNG (soft two-tone gradient) so the browser decodes every thumbnail; no image library needed.
 const CRC = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
 const crc32 = (b) => { let c = 0xffffffff; for (const x of b) c = CRC[(c ^ x) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
@@ -3348,6 +3354,65 @@ scenes.copy = async () => {
       await chatPage.screenshot({ path: join(out, name + "-copy-command.png") });
     });
     await chatPage.context().close();
+  }
+};
+
+scenes.slash = async () => {
+  for (const [name, opts] of [["desktop", { viewport: { width: 1440, height: 900 }, colorScheme: "light" }], ["phone", { viewport: { width: 390, height: 844 }, colorScheme: "light", isMobile: true, hasTouch: true }]]) {
+    const phone = name === "phone";
+    const page = await open(opts);
+    if (phone) await page.locator('[role="tab"][data-tab="chat"]').click();
+    const chatPane = page.locator('section[aria-label="Lead chat"][data-chat-mode="herdr"]');
+    const box = chatPane.locator("[data-composer]"), menu = page.locator("[data-slash-menu]"), first = menu.locator("[data-slash-item]").first();
+    const press = (loc) => (phone ? loc.tap() : loc.click());
+    const type = async (text) => { await box.fill(""); await box.pressSequentially(text); await menu.waitFor(); };
+    const focused = async () => { if (!(await box.evaluate((el) => el === document.activeElement))) throw new Error("composer lost focus"); };
+    await step(name + " slash: / opens the list over the composer with 44px rows, no overflow", async () => {
+      await press(box);
+      await type("/");
+      const rows = await menu.locator("[data-slash-item]").evaluateAll((all) => all.map((el) => el.getBoundingClientRect().height));
+      if (rows.length !== 8 || rows.some((h) => h < 44)) throw new Error("rows " + rows.join(", "));
+      const [m, c] = [await menu.boundingBox(), await box.boundingBox()];
+      if (m.y + m.height > c.y || m.y < 0) throw new Error("menu not above the composer: " + JSON.stringify([m, c]));
+      await assertNoOverflow(page);
+      await page.screenshot({ path: join(out, name + "-slash.png") });
+    });
+    await step(name + " slash: /iyow filters to the initials match; Enter completes it without sending", async () => {
+      const before = sends.length;
+      await type("/iyow");
+      if ((await first.getAttribute("data-slash-item")) !== "in-your-own-words") throw new Error("first is " + (await first.getAttribute("data-slash-item")));
+      await box.press("Enter");
+      await valueOf(box, "/in-your-own-words ");
+      await menu.waitFor({ state: "detached" });
+      await box.pressSequentially("x");
+      await valueOf(box, "/in-your-own-words x");
+      await focused();
+      if (sends.length !== before) throw new Error("Enter sent the message");
+    });
+    await step(name + " slash: a " + (phone ? "tap" : "click") + " on /ref's row inserts it and keeps the composer focused", async () => {
+      await type("/ref");
+      await press(menu.locator('[data-slash-item="reframe"]'));
+      await valueOf(box, "/reframe ");
+      await focused();
+    });
+    await step(name + " slash: arrows move, Tab picks, Escape closes until the text changes", async () => {
+      await type("/");
+      await box.press("ArrowDown");
+      const second = menu.locator("[data-slash-item]").nth(1), want = await second.getAttribute("data-slash-item");
+      await menu.locator('[data-slash-item="' + want + '"][aria-selected="true"]').waitFor();
+      await box.press("Tab");
+      await valueOf(box, "/" + want + " ");
+      await type("/db");
+      await box.press("Escape");
+      await menu.waitFor({ state: "detached" });
+      await valueOf(box, "/db");
+      await box.press("Backspace");
+      await menu.waitFor();
+      await box.press("Escape");
+      await menu.waitFor({ state: "detached" });
+      await type("/d"); // the same text typed anew is not dismissed
+    });
+    await page.context().close();
   }
 };
 

@@ -6,7 +6,8 @@ import { CopyButton } from "./copy.jsx";
 import { ChatPending } from "./work.jsx";
 import { mergeQuoteText } from "../../mods/loomr-flockbook/pure.js";
 import { ATTACH_MAX, PICS_SHOWN, attachError, bareName, chatMode, composing, imageCount, imagesLabel, orchAgent, orchKind, orchNames, orchNote, orchStale, picsOf, quietDetail, quietText, sharedKind, withPending, withoutPaths } from "./orch.js";
-import { uploadImage } from "./data.js";
+import { loadSkills, uploadImage } from "./data.js";
+import { applySlashCompletion, fuzzyMatchSkills, slashToken } from "./slash.js";
 import { answeredAt, answersFor, cardRowId, draftFor, isCardRow, isPending, permLine, pickIn, questionSummary, rowRequest, rowState } from "./leadcard.js";
 import { createScroller } from "./scroll.js";
 import { formatQuotePayload, hhmm, messageQuote, selectionQuote } from "./quote.js";
@@ -70,6 +71,21 @@ function Attachments(props) {
 
 const pickImages = (list) => [...(list ?? [])].filter((f) => f && f.kind !== "string").map((f) => (typeof f.getAsFile === "function" ? f.getAsFile() : f)).filter((f) => f && /^image\//.test(f.type));
 
+// The "/" completions over the composer. mousedown is swallowed so a tap or click never blurs the textarea (the soft
+// keyboard stays up), and a touch can still scroll the list: only a finished tap clicks.
+const SlashMenu = (props) => (
+  <div ref={props.ref} id="slash-menu" role="listbox" aria-label="Slash commands" data-slash-menu onMouseDown={(e) => e.preventDefault()}
+    class="absolute inset-x-0 bottom-full z-40 mb-2 max-h-60 overflow-y-auto overscroll-contain rounded-2xl bg-sheet p-1 shadow-[var(--shadow-pop),0_0_0_1px_var(--hair)]">
+    <For each={props.items}>{(item, i) => (
+      <button type="button" role="option" tabindex="-1" id={"slash-" + i()} data-slash-item={item.name} aria-selected={i() === props.active ? "true" : "false"}
+        onClick={() => props.onPick(item)} class={cn("flex min-h-11 w-full min-w-0 cursor-pointer flex-col justify-center rounded-xl px-2.5 py-1 text-left hover:bg-fill", i() === props.active && "bg-fill")}>
+        <span class="max-w-full truncate font-mono text-[13px] font-[620] text-ink">/{item.name}</span>
+        <Show when={item.description}><span class="max-w-full truncate text-[12px] text-ink-3">{item.description}</span></Show>
+      </button>
+    )}</For>
+  </div>
+);
+
 // Grow (or shrink) a textarea to its text, smoothly, up to max; past it the text scrolls inside.
 function fitHeight(el, max) {
   const from = el.offsetHeight;
@@ -88,10 +104,47 @@ function fitHeight(el, max) {
 // attach: pictures may go with the text (the ImagePlus button, paste, a drop through bind().addFiles); onSend(text, files).
 // anchor = {anchor, ts, selected}: the inline Quote chip; a send goes out as formatQuotePayload(anchor, text) and drops it
 // (back on a failed send); × or Esc in an empty textarea drops it too (onAnchor(null)). onSent fires as a send leaves.
+// slashRepo: "/" completes that repo's skills and commands: arrows move, Tab / Enter / tap pick, Esc closes until the text changes.
 export function Composer(props) {
   const label = () => props.label ?? "Ask Lead", placeholder = () => props.placeholder ?? "Ask Lead…";
   const [text, setText] = createSignal(""), [atts, setAtts] = createSignal([]), [note, setNote] = createSignal("");
-  let ta, pick, caret = false;
+  let ta, pick, menu, caret = false;
+  const [cursor, setCursor] = createSignal(0), [focused, setFocused] = createSignal(false), [dismissed, setDismissed] = createSignal(false);
+  const [skills, setSkills] = createSignal({ repo: null, list: [] }), [active, setActive] = createSignal(0);
+  const token = createMemo(() => (props.slashRepo && !props.disabled ? slashToken(text(), cursor()) : null));
+  createEffect(() => (token() ? props.slashRepo : null), (repo) => { if (repo) loadSkills(repo).then((list) => setSkills({ repo, list }), () => {}); });
+  const matches = createMemo(() => {
+    const t = token();
+    return t && focused() && !dismissed() && skills().repo === props.slashRepo ? fuzzyMatchSkills(skills().list, t.query) : [];
+  });
+  createEffect(() => token()?.query, () => { setActive(0); if (menu) menu.scrollTop = 0; });
+  const current = () => Math.min(active(), matches().length - 1);
+  const move = (by) => {
+    const next = (current() + by + matches().length) % matches().length;
+    setActive(next);
+    menu?.children[next]?.scrollIntoView({ block: "nearest" });
+  };
+  const complete = (item) => {
+    const t = slashToken(ta.value, ta.selectionStart);
+    if (!t) return;
+    const r = applySlashCompletion(ta.value, t, item.name);
+    ta.value = r.text;
+    ta.focus();
+    ta.setSelectionRange(r.cursor, r.cursor);
+    setText(r.text); setCursor(r.cursor);
+  };
+  // True when the open menu took the key; an IME composition keeps all of its own.
+  const menuKey = (e) => {
+    if (!matches().length || composing(e)) return false;
+    if (e.key === "ArrowDown") move(1);
+    else if (e.key === "ArrowUp") move(-1);
+    else if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey) complete(matches()[current()]);
+    else if (e.key === "Escape") { e.stopPropagation(); setDismissed(true); }
+    else return false;
+    e.preventDefault();
+    return true;
+  };
+  const track = () => setCursor(ta.selectionStart);
   createEffect(text, () => {
     if (!ta) return;
     fitHeight(ta, COMPOSER_MAX_PX);
@@ -136,7 +189,8 @@ export function Composer(props) {
     for (const a of kept) if (a.src) URL.revokeObjectURL(a.src);
   };
   return (
-    <form class="mx-auto w-full max-w-[760px] min-w-0" onSubmit={(e) => { e.preventDefault(); submit(); }}>
+    <form class="relative mx-auto w-full max-w-[760px] min-w-0" onSubmit={(e) => { e.preventDefault(); submit(); }}>
+      <Show when={matches().length}><SlashMenu ref={(el) => (menu = el)} items={matches()} active={current()} onPick={complete} /></Show>
       <div data-cbox class="min-w-0 rounded-2xl bg-fill transition-[background-color,box-shadow] duration-150 focus-within:bg-[var(--focus)] focus-within:shadow-[var(--shadow-focus)]">
         <Attachments items={atts()} onRemove={remove} />
         <Show when={props.anchor}>{(q) => <QuoteChip quote={q()} onClear={() => { props.onAnchor?.(null); ta?.focus(); }} />}</Show>
@@ -148,9 +202,11 @@ export function Composer(props) {
           </Show>
           <textarea ref={(el) => (ta = el)} rows={1} value={text()} name="text" enterkeyhint="send" aria-label={label()} placeholder={props.disabled ? "Pick a project first" : placeholder()} disabled={props.disabled}
             data-composer title="Enter to send · Shift+Enter for newline"
-            onInput={(e) => setText(e.currentTarget.value)}
+            aria-controls={matches().length ? "slash-menu" : undefined} aria-activedescendant={matches().length ? "slash-" + current() : undefined}
+            onInput={(e) => { setText(e.currentTarget.value); setDismissed(false); track(); }} onKeyUp={track} onClick={track} onSelect={track}
+            onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
             onPaste={(e) => { if (!props.attach) return; const imgs = pickImages(e.clipboardData?.files?.length ? e.clipboardData.files : e.clipboardData?.items); if (imgs.length) { e.preventDefault(); addFiles(imgs); } }}
-            onKeyDown={(e) => { if (e.key === "Escape" && props.anchor && !text()) { e.preventDefault(); props.onAnchor?.(null); return; } if (e.key === "Enter" && !e.shiftKey && !composing(e)) { e.preventDefault(); submit(); } }}
+            onKeyDown={(e) => { if (menuKey(e)) return; if (e.key === "Escape" && props.anchor && !text()) { e.preventDefault(); props.onAnchor?.(null); return; } if (e.key === "Enter" && !e.shiftKey && !composing(e)) { e.preventDefault(); submit(); } }}
             class="block max-h-[8.25rem] min-h-8 w-full resize-none overflow-y-hidden bg-transparent px-1.5 py-[5px] text-[14px] leading-[22px] text-ink outline-none transition-[height] duration-150 ease-out placeholder:text-ink-3 disabled:cursor-not-allowed max-lg:text-[15px] motion-reduce:transition-none" />
           <button type="submit" disabled={!canSend()} aria-label="Send"
             class="flex size-[30px] shrink-0 cursor-pointer items-center justify-center rounded-full bg-sheet text-ink shadow-[var(--shadow-chip)] transition-[background-color,color,box-shadow,opacity] hover:bg-fill-2 disabled:cursor-default disabled:bg-transparent disabled:text-ink-4 disabled:shadow-none max-lg:size-9"><ArrowUp class="size-4" /></button>
@@ -626,7 +682,7 @@ export function Chat(props) {
       </div>
 
       <div class="shrink-0 px-3 pt-1.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] lg:px-8 lg:pb-[18px]">
-        <Composer bind={(h) => (composer = h)} attach={canAttach()} disabled={!chat.repo || mode() === "loading"} onSend={(...a) => (herdr() ? orch.send(...a) : chat.send(...a))}
+        <Composer bind={(h) => (composer = h)} slashRepo={chat.repo} attach={canAttach()} disabled={!chat.repo || mode() === "loading"} onSend={(...a) => (herdr() ? orch.send(...a) : chat.send(...a))}
           onSent={() => scroller.toBottom()} quote={props.quote} onQuoted={props.onQuoted} anchor={anchor()} onAnchor={setAnchor}
           label={plain() ? "Message " + title() : undefined} placeholder={herdr() ? "Message " + title() + "…" : "Ask Lead…"} />
       </div>

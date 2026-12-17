@@ -3,17 +3,21 @@ import { makeRuntime, runtimeOf, spawnExec } from "./runtime.js";
 import { enqueueNotification, holds, liveSnapshot, recordRawSend, serveAlive, wasRawSent } from "./notify-queue.js";
 import { pinArtifacts, hrefOf, clip, oneLine, isLive, isReady, isStale } from "../mods/spec01-panel/panel.js";
 
-export { pinArtifacts, hrefOf, clip };
+export { pinArtifacts, hrefOf, clip, oneLine };
 // The lead's role is stored as "orchestrator", the value every log already holds and every older reader knows (one it does not
 // know makes it drop the whole event). "lead" is the name people use: taken wherever a role is given or read, and shown.
 export const ROLES = ["orchestrator", "worker", "human", "system"], LEAD_ROLE = "orchestrator";
 export const storedRole = (r) => (r === "lead" ? LEAD_ROLE : r);
 export const shownRole = (r) => (r === LEAD_ROLE ? "lead" : r);
-export const KINDS = ["intent", "dispatch", "progress", "evidence", "decision", "blocked", "reply", "verify", "withdraw", "supersede", "reparent"];
+export const KINDS = ["intent", "dispatch", "progress", "evidence", "decision", "blocked", "reply", "verify", "withdraw", "supersede", "reparent",
+  "attempt_fail", "attempt_cancel", "proof", "auto_hold", "auto_resume", "auto_pause", "auto_unpause", "auto_ship_fail", "auto_ship_ok"];
 export const RETIRE_KINDS = ["withdraw", "supersede"];
 export const BLOCKED_KINDS = ["needs_input", "awaiting_approval"];
 export const FIELDS = ["id", "ts", "thread", "parent_thread", "needs", "repo", "author", "role", "terminal", "kind", "blocked_kind", "idempotency_key", "title", "body", "body_ref", "evidence", "assignee", "successor", "options"];
-// dead_ends (failed paths, for reply events) is the one optional key: present only on events that record some.
+// Optional keys: present only on the events that carry them. dead_ends: failed paths, on replies. The rest belong to autonomous
+// delivery (cli/reconciler.js folds them): tier and owns on an intent; attempt (which try of the goal) on the events about
+// one, with its branch on the dispatch and the refusing gate on its attempt_fail; proof, what cli/kernel.js vouched for.
+export const OPTIONAL_FIELDS = ["dead_ends", "tier", "owns", "attempt", "branch", "gate", "proof"], AUTO_TIERS = ["L0", "L1", "L2"];
 export const INLINE_BYTES = 1024, BRIEF_BYTES = 3072, SHOW_TAIL = 3, IDLE_MS = 3600e3;
 export const BRIEF_HINT = "L1: loomr show <T> --since <cursor> · L2: loomr body <event_id>";
 export const DEFAULT_FILE = process.env.HOME + "/loomr/.state/feed-v2.jsonl";
@@ -22,7 +26,9 @@ const ROLE_SET = new Set(ROLES), KIND_SET = new Set(KINDS), RETIRE_SET = new Set
 // Only these answer a blocked question; progress (a note), evidence and intent leave it in the Inbox. A passing verify of the
 // evidence head written after the blocked also clears it (finalizeFold).
 const UNBLOCK_SET = new Set(["reply", "decision", "dispatch", "withdraw", "supersede"]);
-const FIELD_SET = new Set([...FIELDS, "dead_ends"]);
+const FIELD_SET = new Set([...FIELDS, ...OPTIONAL_FIELDS]);
+// About a repo, not a thread. And the facts only the reconciler may state: a worker's CLI has no way to write them.
+const REPO_KINDS = new Set(["auto_pause", "auto_unpause"]), SYSTEM_KINDS = new Set(["attempt_fail", "attempt_cancel", "proof", "auto_ship_fail", "auto_ship_ok"]);
 const ISO_FAST = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,6})?Z$/;
 const SHA64 = /^[0-9a-f]{64}$/, LINK = /https?:\/\/[^\s"'<>()[\]{}\uff0c\u3002\u3001\uff1b\uff01\uff1f]+/i;
 const dirname = (p) => p.slice(0, p.lastIndexOf("/")) || "/";
@@ -56,7 +62,8 @@ export function checkEvent(e) {
   if (!ROLE_SET.has(e.role)) fail("role must be one of " + ROLES.map(shownRole).join("|"));
   if (!isText(e.repo)) fail("repo required");
   if (!isText(e.author)) fail("author required");
-  if (e.kind !== "verify" && !isText(e.thread)) fail(e.kind + " needs a thread");
+  if (REPO_KINDS.has(e.kind) ? e.thread !== null : e.kind !== "verify" && !isText(e.thread)) fail(e.kind + (REPO_KINDS.has(e.kind) ? " is about a repo and takes no thread" : " needs a thread"));
+  if (SYSTEM_KINDS.has(e.kind) && e.role !== "system") fail(e.kind + " is written by the system only");
   if (!isTextOrNull(e.thread) || !isTextOrNull(e.parent_thread) || !isTextOrNull(e.terminal) || !isTextOrNull(e.idempotency_key) || !isTextOrNull(e.body)) fail("thread, parent_thread, terminal, idempotency_key, body are string|null");
   if (!Array.isArray(e.needs) || !e.needs.every(isText)) fail("needs must be string[]");
   if ((e.kind === "intent") !== isText(e.title)) fail("title is set on intent events and only there");
@@ -77,6 +84,12 @@ export function checkEvent(e) {
     if (e.kind !== "blocked") fail("options are set on blocked events only");
   }
   if (e.dead_ends !== undefined && (!Array.isArray(e.dead_ends) || !e.dead_ends.length || !e.dead_ends.every(isText))) fail("dead_ends must be a non-empty string[] when set");
+  if (e.tier !== undefined && (e.kind !== "intent" || !AUTO_TIERS.includes(e.tier))) fail("tier is " + AUTO_TIERS.join("|") + ", on intent events only");
+  if (e.owns !== undefined && (e.kind !== "intent" || !Array.isArray(e.owns) || !e.owns.length || !e.owns.every(isText))) fail("owns is a non-empty string[], on intent events only");
+  if (e.attempt !== undefined && !isText(e.attempt)) fail("attempt is a non-empty string when set");
+  if (e.branch !== undefined && (e.kind !== "dispatch" || !isText(e.branch))) fail("branch is a non-empty string, on dispatch events only");
+  if (e.gate !== undefined && (e.kind !== "attempt_fail" || !isText(e.gate))) fail("gate is a non-empty string, on attempt_fail events only");
+  if ((e.kind === "proof") !== (e.proof !== undefined) || (e.proof !== undefined && (!isObj(e.proof) || !isText(e.proof.branch) || !isText(e.proof.head) || !isText(e.attempt)))) fail("proof is {branch, head, ...} with an attempt, on proof events and only there");
   if ((e.kind === "supersede") !== isText(e.successor)) fail("successor is set on supersede events and only there");
   if (e.evidence !== null) {
     checkKeys(e.evidence, EV_REQ, EV_OPT, "evidence keys must be exactly cmd, exit, head, summary, and an optional url");
@@ -97,7 +110,7 @@ export function makeEvent(input, now = Date.now()) {
   const extra = Object.keys(input).filter((k) => !FIELD_SET.has(k));
   if (extra.length) fail("unknown fields: " + extra.join(", "));
   const event = Object.fromEntries(FIELDS.map((k) => [k, input[k] ?? (k === "needs" ? [] : null)]));
-  if (input.dead_ends != null) event.dead_ends = input.dead_ends;
+  for (const k of OPTIONAL_FIELDS) if (input[k] != null) event[k] = input[k];
   event.id ??= newEventId(now); event.ts ??= new Date(now).toISOString();
   return checkEvent(event);
 }
@@ -174,13 +187,16 @@ export async function fullBody(file, e) {
 }
 
 let libc;
-export async function lockExclusive(fd) {
+async function flock() {
   if (!libc) {
     const { dlopen, FFIType } = await import("bun:ffi");
     libc = dlopen(process.platform === "darwin" ? "libc.dylib" : "libc.so.6", { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } });
   }
-  if (libc.symbols.flock(fd, 2) !== 0) fail("flock failed");
+  return libc.symbols.flock;
 }
+export async function lockExclusive(fd) { if ((await flock())(fd, 2) !== 0) fail("flock failed"); }
+// LOCK_EX | LOCK_NB: false at once when another open file holds it. The lock goes with the descriptor, so a crash frees it.
+export const tryLock = async (fd) => (await flock())(fd, 2 | 4) === 0;
 export async function appendEvent(path, idempotencyKey, build) {
   mkdirSync(dirname(path), { recursive: true });
   const fd = openSync(path, "a");
@@ -224,6 +240,7 @@ function foldOne(state, e) {
     b.list.push(v); if (v.head.length >= 7) b.byShort.set(v.head.slice(0, 7), v);
     return;
   }
+  if (!e.thread) return;
   let t = state.threads.get(e.thread);
   if (!t) state.threads.set(e.thread, (t = blankThread(e.thread, e)));
   t.events++; if (e.ts > t.updated) t.updated = e.ts;
@@ -488,7 +505,8 @@ const USAGE = [
   "loomr lead [--dir <path>] [--agent agy|claude|codex|pi] [--model <m>] [--repo <r>] [--print-cmd] [--force] [--name <label>]   start the repo's lead here (agent and model: see loomr config; --name: what the web and Herdr call it, at most 32 characters): L0 brief warm-start, guard on; claude and agy also deny file edits, codex by its hook; refused while the repo has another live lead, unless --force",
   "loomr lead rename <terminal> --name <label>   name a live lead, --name \"\" for its default again",
   "loomr config [--json] | config set lead.agent|lead.model|worker.agent|worker.model|decision.provider|decision.light_model|decision.heavy_model <value>   show which agent and model the lead and the workers get and where each comes from, or save one (\"\" clears it). Order: --agent/--model, env, config file, first agent CLI on PATH (lead: agy, claude, codex, pi; worker: claude, codex, agy, pi); another vendor's model is refused, except on pi. Optional decision model (off by default, needs its API key): with both tiers set, post|dispatch --launch without --model asks it light or heavy and takes that tier's model; any failure keeps the usual model",
-  "loomr post --repo <r> --title <t> [--thread <id>] [--parent <t>] [--needs <a,b>] [--body <t>|-] [--launch --model <m> ...]",
+  "loomr post --repo <r> --title <t> [--thread <id>] [--parent <t>] [--needs <a,b>] [--body <t>|-] [--auto] [--tier L0|L1|L2] [--owns <p1,p2,...>] [--launch --model <m> ...]   --auto hands the goal to loomr auto: tier L0 (one worker) unless --tier says L1 (several models race, the first proven branch wins) or L2 (never launched, waits for your approval). --owns (or an \"OWNS:\" bullet list in the body) names the only paths its branch may change: dir/, an exact path, or a glob with *",
+  "loomr auto status [--repo <r>] [--json] | auto tick [--repo <r>] [--repo-dir <d>] [--dry-run] [--json] | auto hold <t> --reason <s> | auto resume <t> | auto pause --repo <r> [--reason <s>] | auto unpause --repo <r>   autonomous delivery of the goals posted with --auto. tick takes one step, then exits: fail an attempt whose terminal died, ship a proven branch through scripts/harness.sh (never --push), check a delivered branch (critical paths, OWNS, weakened tests), or launch the next ready goal. A failed goal is held until resume; a BLOCKED thread, a pause or 2 failed ships in a row stop the whole repo, and unpause also closes that circuit. Config file section: {\"auto\": {\"wip\": 2, \"l0\": [\"claude:opus\"], \"l1\": [\"claude:opus\", \"agy\"]}}",
   "loomr dispatch <t> (--worker <w> --terminal <id> --accept <t>|- | --launch --model <m> [--repo-dir <d>] [--agent claude|agy|codex|pi] [--cmd <c>]) [--runtime auto|hc|rex] [--force]",
   "loomr reply <t> --kind progress|evidence|decision|blocked|reply [--role worker|lead|human] [--blocked-kind needs_input|awaiting_approval] [--option <a> ... [--recommend <a>]] [--cmd <c> --exit <n> --head <h> | --file <p>] [--summary <s>] [--url <u>] [--dead-end <tried X; failed because Y> ...] <text>|-   --dead-end records a failed path (not with --kind reply): show lists them all, --launch hands the worker the last 5",
   "loomr verify --repo <r> --head <h> (--cmd <c> --exit <n> | --file <p>) [--summary <s>] [--retire] [--json]   a passing verify also runs the ratchet on the threads it verifies and prints one line for each that struck (--json: ratchet[])",
@@ -500,8 +518,8 @@ const USAGE = [
   "env: FEED_FILE, FEED_AUTHOR, FEED_TERMINAL, FEED_LIVE, REX_BIN, LOOM_NO_NOTIFY=1, LOOMR_LEAD_AGENT, LOOMR_LEAD_MODEL, LOOMR_WORKER_AGENT, LOOMR_WORKER_MODEL, LOOMR_CONFIG (config file, ~/.config/loomr/config.json), LOOMR_DECISION_PROVIDER (gemini-decision-2|off), GEMINI_API_KEY, GEMINI_BASE_URL",
 ].join("\n");
 
-const FLAGS = new Set(["json", "force", "help", "full", "all", "launch", "dry-run", "retire", "ready", "stale", "raw", "print-cmd", "queue"]);
-const VALUES = new Set(["repo", "filter", "since", "title", "thread", "parent", "needs", "role", "idempotency-key", "body", "worker", "terminal", "accept", "runtime", "kind", "blocked-kind", "cmd", "exit", "head", "summary", "file", "by", "repo-dir", "agent", "model", "limit", "option", "recommend", "dead-end", "session", "settings", "host", "port", "url", "older-than", "cwd", "dir", "name", "files"]);
+const FLAGS = new Set(["json", "force", "help", "full", "all", "launch", "dry-run", "retire", "ready", "stale", "raw", "print-cmd", "queue", "auto"]);
+const VALUES = new Set(["repo", "filter", "since", "title", "thread", "parent", "needs", "role", "idempotency-key", "body", "worker", "terminal", "accept", "runtime", "kind", "blocked-kind", "cmd", "exit", "head", "summary", "file", "by", "repo-dir", "agent", "model", "limit", "option", "recommend", "dead-end", "session", "settings", "host", "port", "url", "older-than", "cwd", "dir", "name", "files", "tier", "owns", "reason"]);
 export function parseArgv(args) {
   const values = {}, positionals = [];
   for (let i = 0; i < args.length; i++) {
@@ -627,7 +645,7 @@ async function runGuard(rest, { env, stdin, now, exec }) {
 }
 
 // The config file for the decision model only: unreadable means no decision model, not an error.
-async function decisionOf(env) {
+export async function decisionOf(env) {
   const [{ readConfig, configPath }, { decisionSettings }] = await Promise.all([import("./config.js"), import("./decide.js")]);
   try { return decisionSettings(env, readConfig(configPath(env)), configPath(env)); }
   catch (e) { return { ...decisionSettings({}, {}), reason: "config unreadable: " + e.message }; }
@@ -809,13 +827,18 @@ export async function run(argv, deps = {}) {
     if (positionals.length) usage(`post takes no positional arguments — pass --thread <id> (got: ${positionals.join(" ")})`);
     if (!v.repo || !v.title) usage("post needs --repo and --title");
     const body = await textArg(v.body, stdin), picked = v.launch ? await launchAgent(async () => ({ title: v.title, body: [body, v.accept && v.accept !== "-" ? v.accept : null].filter(Boolean).join("\n\n") })) : null;
-    const needs = (v.needs ?? "").split(",").map((t) => t.trim()).filter(Boolean), thread = v.thread ?? "t" + newEventId(now).slice(1, 11);
+    const list = (s) => (s ?? "").split(",").map((t) => t.trim()).filter(Boolean);
+    const tier = v.tier ?? (v.auto ? "L0" : null), owns = v.owns === undefined ? null : list(v.owns);
+    if (tier !== null && !AUTO_TIERS.includes(tier)) usage("--tier must be " + AUTO_TIERS.join("|"));
+    if (owns && !owns.length) usage("--owns needs at least one path");
+    const needs = list(v.needs), thread = v.thread ?? "t" + newEventId(now).slice(1, 11);
     const posted = await write((events) => {
       const known = new Set(foldThreads(events).map((t) => t.thread));
       for (const ref of [v.parent, ...needs].filter(Boolean)) if (!known.has(ref)) usage("unknown thread: " + ref);
       if (known.has(thread)) usage("thread exists: " + thread);
-      return { kind: "intent", role: pickRole("post", v.role, LEAD_ROLE), thread, repo: v.repo, title: v.title, parent_thread: v.parent ?? null, needs, body };
+      return { kind: "intent", role: pickRole("post", v.role, LEAD_ROLE), thread, repo: v.repo, title: v.title, parent_thread: v.parent ?? null, needs, body, tier, owns };
     });
+    if (tier && tier !== "L2" && !(await import("./kernel.js")).parseOwns({ owns, body })) posted.out += "note: no OWNS declared, so the kernel will refuse every change; supersede it with one that has --owns\n";
     if (!v.launch) return posted;
     const launched = await launchThread(posted.event.thread, v.accept && v.accept !== "-" ? v.accept : null, picked, key ? key + ":dispatch" : null);
     return { code: 0, out: posted.out + launched.out };
@@ -832,7 +855,7 @@ export async function run(argv, deps = {}) {
     const role = pickRole("reply", v.role, "worker"), evidence = await evidenceFrom(v), options = optionsFrom(v), deadEnds = deadEndsFrom(v), body = await textArg(positionals[1], stdin);
     if (!body) usage("reply needs a body (text or -)");
     let target = null, prevUpdated = null;
-    const written = await write((events) => { target = threadIn(events, positionals[0]); prevUpdated = target.updated; return { kind: v.kind, role, thread: target.thread, repo: target.repo, blocked_kind: v["blocked-kind"] ?? null, body, evidence, options, dead_ends: deadEnds }; });
+    const written = await write((events) => { target = threadIn(events, positionals[0]); prevUpdated = target.updated; return { kind: v.kind, role, thread: target.thread, repo: target.repo, blocked_kind: v["blocked-kind"] ?? null, body, evidence, options, dead_ends: deadEnds, attempt: env.FEED_THREAD === target.thread ? env.FEED_ATTEMPT || null : null }; });
     const done = signed(evidence, written);
     const clock = !written.duplicate && target && env.FEED_THREAD === target.thread ? workerClockLine(target, now, prevUpdated) : null;
     const tail = clock ? clock + "\n" : "";
@@ -940,6 +963,32 @@ export async function run(argv, deps = {}) {
       return emit({ repo: r.repo, node: r.node, rev: r.rev }, `ok ${r.node.id} ${r.repo}${r.node.queued ? " queued" : ""}\n`);
     }
     usage("outline takes read|add");
+  }
+  if (command === "auto") {
+    const [sub, id, ...extra] = positionals, onThread = sub === "hold" || sub === "resume", auto = await import("./reconciler.js");
+    if (!["status", "tick", "hold", "resume", "pause", "unpause"].includes(sub)) usage("auto takes status|tick|hold|resume|pause|unpause");
+    if (extra.length || (id !== undefined && !onThread)) usage("auto " + sub + (onThread ? " takes one <thread>" : " takes no positional arguments"));
+    if (sub === "status") { const rows = await auto.autoStatus({ file, repo: v.repo ?? null, env, exec }); return emit(rows, auto.formatAutoStatus(rows)); }
+    if (sub === "tick") {
+      const r = await auto.runReconcileTick({ file, repo: v.repo ?? null, repoDir: v["repo-dir"] ?? deps.cwd ?? process.cwd(), dryRun: Boolean(v["dry-run"]), env, exec });
+      return emit(r, auto.formatTick(r));
+    }
+    const reason = v.reason?.trim() || null, role = LEAD_ROLE;
+    if (onThread) {
+      if (sub === "hold" && !reason) usage("auto hold needs --reason");
+      return write((events) => {
+        const t = threadIn(events, id), goal = auto.foldAutoState(events).threads.get(t.thread) ?? usage(t.thread + " is not an autonomous goal: it was posted without --auto or --tier");
+        if (t.retired || t.verified) throw new Exit(1, t.thread + " is finished: " + t.status);
+        if (Boolean(goal.held) === (sub === "hold")) throw new Exit(1, t.thread + (goal.held ? " is already held: " + oneLine(goal.held.reason) : " is not held"));
+        return { kind: "auto_" + sub, role, thread: t.thread, repo: t.repo, body: reason };
+      });
+    }
+    if (!v.repo) usage("auto " + sub + " needs --repo");
+    return write((events) => {
+      const r = auto.foldAutoState(events).repos.get(v.repo);
+      if (sub === "pause" ? r?.paused : !r?.paused && !(r?.consecFailures >= auto.BREAKER)) throw new Exit(1, v.repo + (sub === "pause" ? " is already paused" : " is not paused"));
+      return { kind: "auto_" + sub, role, thread: null, repo: v.repo, body: reason };
+    });
   }
   if (command === "serve") {
     const port = v.port === undefined ? 4200 : /^\d+$/.test(v.port) && Number(v.port) < 65536 ? Number(v.port) : usage("--port must be 0-65535");

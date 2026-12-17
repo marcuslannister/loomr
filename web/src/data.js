@@ -39,6 +39,18 @@ export function uploadImage(file, { onProgress, signal } = {}) {
   });
 }
 
+// The "/" completions of a repo, kept in memory for a minute; a failed read is asked again.
+const SKILLS_KEEP_MS = 60_000, skillLists = new Map();
+export function loadSkills(repo) {
+  let box = skillLists.get(repo);
+  if (!box || Date.now() - box.at > SKILLS_KEEP_MS) {
+    const list = api("/api/skills?repo=" + encodeURIComponent(repo)).then((j) => j.skills);
+    skillLists.set(repo, (box = { at: Date.now(), list }));
+    list.catch(() => skillLists.delete(repo));
+  }
+  return box.list;
+}
+
 // A polling loop that runs while the page is visible (and once at once on becoming visible); returns its stop.
 const every = (ms, run) => {
   const t = setInterval(() => { if (!document.hidden) run(false); }, ms), vis = () => { if (!document.hidden) run(true); };

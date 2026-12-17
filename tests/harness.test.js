@@ -13,9 +13,37 @@ const test = bunTest.concurrent;
 const GIT = Bun.spawnSync(["git", "--exec-path"]).stdout.toString().trim();
 const REPO = join(import.meta.dir, ".."), HARNESS = join(REPO, "scripts/harness.sh");
 const made = [];
-afterAll(() => { for (const b of made) { b.server.stop(true); rmSync(b.root, { recursive: true, force: true }); } });
+afterAll(async () => {
+  for (const b of made) {
+    if (b.server) { b.server.proc.kill(); await b.server.proc.exited; }
+    rmSync(b.root, { recursive: true, force: true });
+  }
+});
 const write = (p, text, mode) => { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, text); if (mode) chmodSync(p, mode); };
 const bytes = (s) => Buffer.byteLength(s);
+
+// The live page is served by a process of its own: this one blocks in spawnSync for longer than curl waits. It logs each
+// method to $BOX/live-calls, and exits when its stdin closes, so it cannot outlive a runner that dies before afterAll.
+const SERVER = `
+  import { appendFileSync, readFileSync } from "node:fs";
+  const root = process.argv.at(-1);
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+    appendFileSync(root + "/live-calls", req.method + "\\n");
+    return req.method === "GET" ? new Response(readFileSync(root + "/served.html")) : new Response(null, { status: 404 });
+  } });
+  console.log(server.url.href);
+  for await (const _ of Bun.stdin.stream());
+  process.exit();
+`;
+async function serve(root) {
+  const proc = Bun.spawn([process.execPath, "-e", SERVER, root], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+  let out = "";
+  for await (const chunk of proc.stdout) {
+    out += Buffer.from(chunk);
+    if (out.includes("\n")) return { proc, url: out.trim() };
+  }
+  throw new Error("live server exited before printing its URL");
+}
 
 // FAULT picks the one thing that goes wrong; every shim logs its call to $BOX/calls.
 const SHIMS = {
@@ -69,7 +97,7 @@ function sandbox() {
   mkdirSync(env.HOME);
   for (const [name, text] of Object.entries(SHIMS)) write(join(root, "shims", name), text, 0o755);
   write(join(root, "gh-user"), "owner\n"); write(join(root, "gh-known"), "owner\npublisher\n");
-  write(join(root, "served.html"), "an old page\n"); write(join(root, "calls"), "");
+  write(join(root, "served.html"), "an old page\n"); write(join(root, "calls"), ""); write(join(root, "live-calls"), "");
   write(join(repo, ".gitignore"), "node_modules/\n");
   write(join(repo, "install.sh"), '#!/bin/sh\necho "install.sh" >> "$BOX/calls"\n[ "$FAULT" != install ]\n', 0o755);
   write(join(repo, "web/package.json"), "{}\n"); write(join(repo, "web/bun.lock"), "{}\n"); write(join(repo, "web/smoke.js"), "\n");
@@ -80,13 +108,9 @@ function sandbox() {
   // origin/main has its own history and the same tree, like the public repo.
   git(root, "init", "-q", "--bare", "-b", "main", origin); git(repo, "remote", "add", "origin", origin);
   git(repo, "push", "-q", "origin", git(repo, "commit-tree", "HEAD^{tree}", "-m", "public first") + ":refs/heads/main");
-  const methods = [];
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
-    methods.push(req.method);
-    return req.method === "GET" ? new Response(readFileSync(join(root, "served.html"))) : new Response(null, { status: 404 });
-  } });
   const b = {
-    root, repo, origin, git, server, methods,
+    root, repo, origin, git, server: null,
+    methods: () => readFileSync(join(root, "live-calls"), "utf8").split("\n").filter(Boolean),
     calls: () => readFileSync(join(root, "calls"), "utf8").split("\n").filter(Boolean),
     ghUser: () => readFileSync(join(root, "gh-user"), "utf8").trim(),
     // A finished worker: its branch, checked out in its own worktree, one commit ahead of main.
@@ -111,8 +135,9 @@ function sandbox() {
     }),
     async run(args, extra = {}) {
       writeFileSync(join(root, "calls"), "");
+      b.server ??= await serve(root);
       const p = Bun.spawn([HARNESS, ...args], { cwd: root, stdout: "pipe", stderr: "pipe", env: {
-        ...env, REAL_BUN: process.execPath, POLICY: join(REPO, "cli/policy.js"), LOOMR_ROOT: repo, LOOMR_LIVE_URL: server.url.href, LOOMR_LIVE_WAIT: "1", LOOMR_LOG_BASE: root, LOOMR_PUSH_URL: origin, LOOMR_PUSH_USER: "publisher", ...extra,
+        ...env, REAL_BUN: process.execPath, POLICY: join(REPO, "cli/policy.js"), LOOMR_ROOT: repo, LOOMR_LIVE_URL: b.server.url, LOOMR_LIVE_WAIT: "1", LOOMR_LOG_BASE: root, LOOMR_PUSH_URL: origin, LOOMR_PUSH_USER: "publisher", ...extra,
       } });
       const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
       return { code, out, err };
@@ -187,7 +212,7 @@ test("ship without --push: goes live locally, only ever GETs the page, never cal
   const r = await b.run(["ship"]);
   expectGreen(r, "ship"); expectClean(b);
   expect(b.state()).toMatchObject({ origin, page: "page one\n" });
-  expect(new Set(b.methods)).toEqual(new Set(["GET"]));
+  expect(new Set(b.methods())).toEqual(new Set(["GET"]));
   expect(ran(b, "gh")).toBe(false); expect(ran(b, "loomr")).toBe(false);
 }, 30000);
 

@@ -10,6 +10,7 @@ These are the rules the code does not show. For commands and flags, run `loomr -
 - No event closes a thread. Status is derived from the events, the live terminals in `hc` or `rex`, and the repo's verify results.
 - Retirement is an event: `withdraw` or `supersede`. It is final. Post a new thread instead of reviving an old one.
 - `evidence.head` is a content address. It is the git commit for code and the SHA-256 of the file for anything else. A thread is verified only when a passing `verify` in its repo names that head.
+- Autonomous delivery is ledger facts too. On an `intent`: `tier` (L0, L1 or L2; only a thread that has one is ever touched) and `owns` (the paths its branch may change). A `proof` event binds the kernel's verdict to one branch head. `auto_hold` parks a goal until `auto_resume`. `cli/reconciler.js` keeps no state of its own: each tick folds the log and takes one step.
 - A reader ignores a key it does not know, so old logs keep working. Never give an old key a new meaning. For that reason the Lead's stored `role` stays `orchestrator`.
 - `FEED_FILE` points every command at another log. Use a copy of the log for trial writes, never the real one.
 - The CLI, the web page and the Herdr panel share the pure helpers in `mods/spec01-panel/panel.js`. A change there changes all three.
@@ -22,6 +23,8 @@ These are the rules the code does not show. For commands and flags, run `loomr -
 - After a change under `web/`, run `cd web && bun run build` and commit `web/dist/index.html`. `cli/serve.js` embeds that file, and `check` fails a stale copy.
 - During development, do not write to installed state: the real feed under `~/loomr/.state`, `~/.claude/settings.json`, `~/.local/bin`, the Herdr mod folder or the launchd service `com.local.loomr-serve`. Only `install.sh`, `uninstall.sh` and `harness.sh ship` touch them. Tests use temp dirs and `FEED_FILE`.
 - One clone is the whole install. `install.sh` links the binary, the skills, the Herdr mods and the guard hooks. `uninstall.sh` removes only what points into a loomr checkout.
+- `loomr serve` ticks the autonomous goals of the log it reads, and a tick can launch workers and merge into `main`. Before you serve a copy of the real log, run `loomr auto pause --repo <r>` on that copy for every repo `loomr auto status` lists.
+- A ship that `serve` starts runs in its own session (`handoffShip`), because shipping Loomr restarts `serve`. Do not move it back into the `serve` process.
 - `loomr serve` has no login. The tailnet is the access boundary. Keep the host check (an IP, `localhost`, a bare MagicDNS name or `*.ts.net`) and the 403 for a foreign `Origin` on every write.
 - A guarded Lead does not edit code. The guard hook refuses the edit, so dispatch a worker.
 - A message that one agent sends another with `hc send` starts with `<hc>` or `<loomr>`, or passes `--from`. The guard refuses a bare one.
@@ -41,6 +44,8 @@ These are the rules the code does not show. For commands and flags, run `loomr -
 | `cli/search.js` | `search` ranking, no I/O |
 | `cli/outline.js` | One outline per workspace, `outlines/<repo>.md`: read, add, queue |
 | `cli/policy.js`, `cli/decide.js` | Ship tier (docs, standard, critical) from the changed paths; the optional decision model |
+| `cli/kernel.js` | Autonomous merge verdict, the minimal TCB: critical paths, OWNS, weakened tests, optional decision-model brake. Reads only git and the declared scope |
+| `cli/reconciler.js` | `loomr auto` and the `serve` auto loop: projection, pure planner, one step per tick |
 | `cli/ratchet.js` | 2-strike detector behind `ratchet` and `verify`, and its red-before-green worker brief |
 | `web/` | The served page. `bun run build` writes `web/dist/index.html`; `bun run smoke` drives it in a browser |
 | `mods/loomr`, `mods/loomr-flockbook`, `mods/spec01-*` | Herdr mods |

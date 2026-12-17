@@ -14,13 +14,13 @@ import { byId, textOf } from "./loomr/stub/ui.mjs";
 import { fakeCx } from "./loomr/fake-cx.mjs";
 
 // The mod imports its kit as ./kit (install links it there): a temp copy with the kit in place, as tests/panel.test.mjs does.
-let modDir, OutlineTab, Spec01Panel, INK;
+let modDir, OutlineTab, A, OUTLINE_KEYS, Spec01Panel, INK;
 beforeAll(async () => {
   const root = new URL("../", import.meta.url).pathname;
   modDir = await mkdtemp(join(tmpdir(), "spec01-outline-"));
   cpSync(join(root, "mods/spec01-panel"), modDir, { recursive: true, filter: (p) => !p.includes("/kit") });
   cpSync(join(root, "mods/spec01-kit"), join(modDir, "kit"), { recursive: true });
-  ({ OutlineTab } = await import(join(modDir, "outline-tab.js")));
+  ({ OutlineTab, OUTLINE_ACTIONS: A, OUTLINE_KEYS } = await import(join(modDir, "outline-tab.js")));
   ({ default: Spec01Panel } = await import(join(modDir, "main.js")));
   ({ INK } = await import(join(modDir, "kit/tokens.js")));
 });
@@ -64,7 +64,7 @@ test("a promoted node is read-only: no text edit, no indent or outdent; it still
   expect(O.setCollapsed(nodes, "b", true).nodes[1].collapsed).toBe(true);
   expect(shape(O.remove(nodes, "b").nodes)).toBe("a:0 d:1 e:0");
   // An unsent node next to it still edits.
-  expect(O.setText(nodes, "d", "  new\ntext ").nodes[3].text).toBe("new text");
+  expect(O.setText(nodes, "d", "two\nlines ").nodes[3].text).toBe("two lines ");   // a break becomes a space, nothing is trimmed
   expect(O.setText(nodes, "d", "d")).toBeNull();
 });
 
@@ -89,15 +89,81 @@ test("hoist: visible rows are the root's subtree from depth 0, breadcrumbs walk 
   expect(O.visibleRows(folded).map((r) => r.node.id)).toEqual(["a", "b", "d", "e"]);
 });
 
-test("quick capture appends a root node, or the last child of the hoisted node (which opens)", () => {
-  expect(shape(O.addNode(tree(), null, "n", "idea").nodes)).toBe("a:0 b:1 c:2 d:1 e:0 n:0");
+test("a click on the empty end: a blank root line, or the hoisted node's last child (which opens), never a stack of blanks", () => {
+  const top = O.appendNode(tree(), null, "n");
+  expect([shape(top.nodes), top.focus]).toEqual(["a:0 b:1 c:2 d:1 e:0 n:0", { id: "n", caret: 0 }]);
+  const again = O.appendNode(top.nodes, null, "m");
+  expect([again.same, again.nodes, again.focus]).toEqual([true, top.nodes, { id: "n", caret: 0 }]);
   const folded = tree().map((n) => (n.id === "b" ? { ...n, collapsed: true } : n));
-  const under = O.addNode(folded, "b", "n", " idea ").nodes;
+  const under = O.appendNode(folded, "b", "n").nodes;
   expect(shape(under)).toBe("a:0 b:1 c:2 n:2 d:1 e:0");
   expect(under[1].collapsed).toBe(false);
-  expect(under[3].text).toBe("idea");
-  expect(O.addNode(tree(), null, "n", "   ")).toBeNull();
+  expect(O.appendNode([], null, "n").nodes).toEqual([node("n", 0, "")]);
   expect(O.NODE_ID_RE.test(O.newId())).toBe(true);
+});
+
+test("a line below a sent node: after its subtree at its depth, the sent node untouched, a blank one already there reused", () => {
+  const nodes = [node("a", 0), node("s", 1, "sent", { promoted: sentMark }), node("k", 2, "sent kid", { promoted: sentMark }), node("t", 1, "sent too", { promoted: sentMark })];
+  const r = O.insertAfter(nodes, "s", "n");
+  expect([shape(r.nodes), r.focus, r.same]).toEqual(["a:0 s:1 k:2 n:1 t:1", { id: "n", caret: 0 }, undefined]);
+  expect(r.nodes.filter((x) => x.id !== "n")).toEqual(nodes);
+  const again = O.insertAfter(r.nodes, "s", "m");
+  expect([again.same, again.nodes, again.focus]).toEqual([true, r.nodes, { id: "n", caret: 0 }]);
+  // A blank line at another depth is not the sibling: under a sent child the new line stays beside the child.
+  expect(shape(O.insertAfter(r.nodes, "k", "m").nodes)).toBe("a:0 s:1 k:2 m:2 n:1 t:1");
+  // Never above the floor, and Enter's split on a sent node is the same edit.
+  expect(shape(O.insertAfter([node("s", 0, "sent", { promoted: sentMark })], "s", "n", { floor: 1 }).nodes)).toBe("s:0 n:1");
+  expect(O.split(r.nodes, "s", 0, "m")).toEqual(again);
+  expect(O.insertAfter(nodes, "gone", "n")).toBeNull();
+});
+
+test("Enter (split): mid-line, end of line, end of a line with open children, an empty nested line, the very start", () => {
+  const nodes = [node("a", 0, "hello world"), node("b", 1, "kid"), node("c", 0, "solo")];
+  // Mid-line: the text after the caret is the next line, the caret at its start.
+  const mid = O.split(nodes, "c", 2, "n");
+  expect([shape(mid.nodes), mid.nodes.map((n) => n.text), mid.focus]).toEqual(["a:0 b:1 c:0 n:0", ["hello world", "kid", "so", "lo"], { id: "n", caret: 0 }]);
+  // End of a line with no children: a blank next sibling.
+  expect(shape(O.split(nodes, "b", 3, "n").nodes)).toBe("a:0 b:1 n:1 c:0");
+  // End of a line whose children show: a blank first child.
+  const kid = O.split(nodes, "a", 11, "n");
+  expect([shape(kid.nodes), kid.nodes[1].text]).toEqual(["a:0 n:1 b:1 c:0", ""]);
+  // Folded children: the new line follows the whole subtree, at the same depth.
+  const folded = nodes.map((n) => (n.id === "a" ? { ...n, collapsed: true } : n));
+  expect(shape(O.split(folded, "a", 11, "n").nodes)).toBe("a:0 b:1 n:0 c:0");
+  // An empty last child steps out one level and keeps the caret.
+  const out = O.split([node("a", 0), node("e", 1, "")], "e", 0, "n");
+  expect([shape(out.nodes), out.focus]).toEqual(["a:0 e:0", { id: "e", caret: null }]);
+  // ...never past the floor (the hoisted root's first level): there it is a new line.
+  expect(shape(O.split([node("a", 0), node("e", 1, "")], "e", 0, "n", { floor: 1 }).nodes)).toBe("a:0 e:1 n:1");
+  // The very start of a line with text: a blank line above, the caret stays.
+  const above = O.split(nodes, "c", 0, "n");
+  expect([shape(above.nodes), above.focus]).toEqual(["a:0 b:1 n:0 c:0", { id: "c", caret: 0 }]);
+});
+
+test("move, the neighbor walk (sent lines skipped) and dropping an empty line", () => {
+  expect(shape(O.move(tree(), "d", -1).nodes)).toBe("a:0 d:1 b:1 c:2 e:0");
+  expect(shape(O.move(tree(), "a", 1).nodes)).toBe("e:0 a:0 b:1 c:2 d:1");
+  expect(O.move(tree(), "a", -1)).toBeNull();
+  const nodes = [node("a", 0), node("s", 0, "sent", { promoted: sentMark }), node("b", 0), node("e", 0, "")];
+  expect([O.neighbor(nodes, null, "b", -1), O.neighbor(nodes, null, "a", 1), O.neighbor(nodes, null, "a", -1)]).toEqual(["a", "b", null]);
+  expect(O.dropEmpty(nodes, "e")).toEqual({ nodes: nodes.slice(0, 3), focus: { id: "b", caret: "end" } });
+  expect(O.dropEmpty([node("e", 0, ""), node("a", 0)], "e").focus).toEqual({ id: "a", caret: 0 });
+  expect(O.dropEmpty([node("e", 0, "")], "e")).toEqual({ nodes: [], focus: null });
+  expect(O.dropEmpty(nodes, "b")).toBeNull();                                     // text: never
+  expect(O.dropEmpty([node("e", 0, ""), node("k", 1)], "e")).toBeNull();         // children: never
+});
+
+test("undo / redo: a burst of typing is one step, the caret comes back with the outline, the server's marks stay", () => {
+  let h = O.createHistory();
+  const v0 = [node("a", 0, "")], v1 = [node("a", 0, "h")], v2 = [node("a", 0, "hi")];
+  h = O.record(h, { nodes: v0, focus: { id: "a", caret: 0 } }, { key: "text:a", at: 1000 });
+  h = O.record(h, { nodes: v1, focus: { id: "a", caret: 1 } }, { key: "text:a", at: 1500 });
+  expect(h.past.length).toBe(1);
+  const back = O.undo(h, { nodes: v2.map((n) => ({ ...n, queued: queuedMark })), focus: { id: "a", caret: 2 } });
+  expect([back.nodes[0].text, back.nodes[0].queued, back.focus]).toEqual(["", queuedMark, { id: "a", caret: 0 }]);
+  const fwd = O.redo(back.history, { nodes: back.nodes, focus: back.focus });
+  expect([fwd.nodes[0].text, fwd.focus]).toEqual(["hi", { id: "a", caret: 2 }]);
+  expect(O.undo(O.createHistory(), { nodes: v0 })).toBeNull();
 });
 
 test("#tmx references: each once, in order, with a live chip from the panel's threads", () => {
@@ -182,10 +248,31 @@ function fakeServe({ up = true, promote = null } = {}) {
 }
 const host = (threads = []) => ({ threads, repo: null, toasts: [], opened: [], bin: () => "/h/loomr/bin/loomr", workspaceRepo: () => "loomr",
   toast(ok, text) { this.toasts.push([ok, text]); }, toneColor: (t) => "#" + t, openThread(id) { this.opened.push(id); }, empty: (t) => t });
+// The stub field with what GPUI's InputState also has: a caret (at the end after set_value), focus and blur.
+function caretField(f) {
+  let r = { start: 0, end: 0 };
+  const set = f.set_value;
+  return Object.assign(f, {
+    set_value: (x) => { set(x); r = { start: x.length, end: x.length }; },
+    selected_range: () => ({ ...r }), set_selected_range: (x) => { r = { ...x }; },
+    focused: false, focus() { f.focused = true; }, blur() { f.focused = false; },
+  });
+}
 async function openTab(h = host()) {
   const cx = { ...fakeCx(), stop_propagation() {} }, tab = new OutlineTab(h, cx);
+  caretField(tab.editInput);
   await cx.settle();
-  return { tab, cx, h, click: async (id) => { const el = byId(tab.body(), id); expect(el).not.toBeNull(); el._h.on_click({}, cx); await cx.settle(); } };
+  const editor = () => byId(tab.body(), "oedit-" + tab.editing);
+  return {
+    tab, cx, h, editor,
+    click: async (id) => { const el = byId(tab.body(), id); expect(el).not.toBeNull(); el._h.on_click({}, cx); await cx.settle(); },
+    // Typing: the field's new text and caret, then its change event.
+    type: async (text, caret = text.length) => { tab.editInput.set_value(text); tab.editInput.set_selected_range({ start: caret, end: caret }); tab.editInput._h.change({}, cx); await cx.settle(); },
+    // A key: the action the keymap dispatches for it, on the row being written (Enter is the field's submit).
+    press: async (action) => { if (action === "enter") tab.editInput._h.submit({}, cx); else editor()._h["on_action:" + action]({}, cx); await cx.settle(); },
+    // The typing pause runs out.
+    pause: async () => { for (const t of cx.timers.splice(0)) t.f(cx); await cx.settle(); },
+  };
 }
 
 test("the tab reads through loomr serve after the constructor's turn, never in it", async () => {
@@ -216,33 +303,260 @@ test("with serve down the tab reads through the CLI and turns read-only: no capt
   expect(byId(body, "otext-a")._h.on_click).toBeUndefined();
 });
 
-test("capture, inline edit, indent and delete save through /api/outline/save, marks never sent", async () => {
+test("no capture bar: a click puts the caret in a line, typing lands at once and saves after a pause, Esc keeps it", async () => {
   reset(); Object.assign(INK, SKINS["linear-light"]);
   const state = fakeServe();
-  const { tab, cx, click } = await openTab();
-  tab.addInput.set_value("third idea"); tab.addInput._h.submit({}, cx); await cx.settle();
-  expect(tab.addInput.value()).toBe("");
-  expect(state.saves.at(-1).map((n) => n.text)).toEqual(["first", "child", "third idea"]);
+  const { tab, cx, click, type, press, pause } = await openTab();
+  expect([tab.addInput, typeof tab.captureBar, textOf(tab.body())]).toEqual([undefined, "undefined", expect.not.stringContaining("Add an idea")]);
+  await click("otext-a");
+  expect([tab.editing, tab.editInput.value(), tab.editInput.selected_range(), tab.editInput.focused]).toEqual(["a", "first", { start: 5, end: 5 }, true]);
+  expect(byId(tab.body(), "oedit-a")).not.toBeNull();
+  await type("first, renamed");
+  expect(tab.find("a").text).toBe("first, renamed");       // in memory at once
+  expect(state.saves.length).toBe(0);                      // the save waits for a pause
+  await pause();
+  expect(state.saves.at(-1).map((n) => n.text)).toEqual(["first, renamed", "child"]);
   expect(state.savedTo.at(-1)).toBe("loomr");
   for (const n of state.saves.at(-1)) expect(Object.keys(n).sort()).toEqual(["collapsed", "depth", "id", "text"]);
-  const id = tab.nodes[2].id;
-  await click("otext-" + id);
-  expect(tab.editing).toBe(id);
-  expect(byId(tab.body(), "oedit-" + id)).not.toBeNull();
-  tab.editInput.set_value("third, renamed"); tab.editInput._h.submit({}, cx); await cx.settle();
-  expect(tab.editing).toBeNull();
-  expect(state.nodes[2].text).toBe("third, renamed");
-  // Esc drops the edit.
-  await click("otext-a");
-  tab.editInput.set_value("dropped");
-  byId(tab.body(), "oedit-a")._h["on_action:spec01_outline_edit_cancel"]({}, cx); await cx.settle();
-  expect(tab.find("a").text).toBe("first");
+  // Esc keeps what was typed and leaves the line.
+  await type("first, kept");
+  await press(A.escape);
+  expect([tab.editing, tab.editInput.focused, state.nodes[0].text]).toEqual([null, false, "first, kept"]);
+  // A blur keeps an emptied line empty (no revert to the old text).
+  await click("otext-b");
+  await type("");
+  tab.editAt = 0; tab.editInput._h.blur({}, cx); await cx.settle();
+  expect([tab.editing, state.nodes[1].text]).toEqual([null, ""]);
+  // Three lines now: the mouse fallbacks still indent and delete.
+  await click("otext-b");
+  await type("kid");
+  await press(A.escape);
+  await click("outline-tail");
+  const id = tab.editing;
+  await type("third");
+  await press(A.escape);
+  expect(state.nodes.map((n) => n.text)).toEqual(["first, kept", "kid", "third"]);
   tab.hover = id;
   await click("oin-" + id);
   expect(shape(state.nodes)).toBe("a:0 b:1 " + id + ":1");
   tab.hover = "a";
   await click("odel-a");
   expect(state.nodes).toEqual([]);
+});
+
+test("Enter splits at the caret and the caret goes to the new line; Enter on an empty last child steps it out, focus kept", async () => {
+  reset(); Object.assign(INK, SKINS["linear-light"]);
+  const state = fakeServe();
+  const { tab, click, type, press, editor } = await openTab();
+  await click("otext-b");
+  await type("child two", 5);
+  await press("enter");
+  const two = tab.editing;
+  expect(two).not.toBe("b");
+  expect([shape(tab.nodes), tab.nodes.map((n) => n.text)]).toEqual(["a:0 b:1 " + two + ":1", ["first", "child", " two"]]);
+  expect([tab.editInput.value(), tab.editInput.selected_range(), tab.editInput.focused]).toEqual([" two", { start: 0, end: 0 }, true]);
+  expect(state.nodes.map((n) => n.text)).toEqual(["first", "child", " two"]);          // a split saves at once
+  // The end of the line: a blank next sibling, the caret in it.
+  await type(" two", 4);
+  await press("enter");
+  const blankId = tab.editing;
+  expect([shape(tab.nodes), tab.editInput.value(), editor()._a.key_context]).toEqual(["a:0 b:1 " + two + ":1 " + blankId + ":1", "", "Spec01OutlineEmpty"]);
+  // Enter on that empty last child: it steps out to the top level and keeps the caret.
+  await press("enter");
+  expect([tab.editing, shape(tab.nodes), tab.editInput.focused]).toEqual([blankId, "a:0 b:1 " + two + ":1 " + blankId + ":0", true]);
+  // A selection goes first: "first" with "irs" selected splits into "f" and "t".
+  await click("otext-a");
+  tab.editInput.set_selected_range({ start: 1, end: 4 });
+  await press("enter");
+  // a shows its children, so the tail is its first child.
+  expect([tab.nodes[0].text, tab.nodes[1].text, tab.nodes[1].depth, tab.editing]).toEqual(["f", "t", 1, tab.nodes[1].id]);
+});
+
+test("Tab and Shift+Tab nest the line being written, keep its text and caret, and never pass the floor", async () => {
+  reset(); Object.assign(INK, SKINS["linear-light"]);
+  const state = fakeServe();
+  const { tab, click, type, press } = await openTab();
+  await click("outline-tail");
+  const id = tab.editing;
+  await type("third", 2);
+  await press(A.indent);
+  expect([shape(tab.nodes), tab.editing, tab.find(id).text, tab.editInput.selected_range(), tab.editInput.focused]).toEqual(["a:0 b:1 " + id + ":1", id, "third", { start: 2, end: 2 }, true]);
+  expect(shape(state.nodes)).toBe("a:0 b:1 " + id + ":1");                                  // the text and the move saved together
+  expect(state.nodes[2].text).toBe("third");
+  await press(A.indent);
+  expect(shape(tab.nodes)).toBe("a:0 b:1 " + id + ":2");
+  await press(A.indent);                                                                     // no sibling above: nothing
+  expect(shape(tab.nodes)).toBe("a:0 b:1 " + id + ":2");
+  tab.editInput.set_selected_range({ start: 1, end: 4 });
+  await press(A.outdent);
+  expect([shape(tab.nodes), tab.editInput.selected_range()]).toEqual(["a:0 b:1 " + id + ":1", { start: 1, end: 4 }]);
+  await press(A.outdent); await press(A.outdent);
+  expect(shape(tab.nodes)).toBe("a:0 b:1 " + id + ":0");
+  // Hoisted into a, its first level is the floor.
+  await press(A.escape);
+  await click("obullet-a");
+  await click("otext-b");
+  await press(A.outdent);
+  expect(shape(tab.nodes)).toBe("a:0 b:1 " + id + ":0");
+});
+
+test("Backspace is bound only on a blank line: there it takes the line away and the caret goes to the end of the line above", async () => {
+  reset(); Object.assign(INK, SKINS["linear-light"]);
+  const state = fakeServe();
+  expect(OUTLINE_KEYS.filter((k) => k.keystroke === "backspace")).toEqual([{ keystroke: "backspace", action: A.drop, context: "Spec01OutlineEmpty > Input" }]);
+  for (const [keystroke, action] of [["tab", A.indent], ["shift-tab", A.outdent], ["up", A.up], ["down", A.down], ["alt-up", A.moveUp], ["alt-down", A.moveDown], ["secondary-z", A.undo], ["secondary-shift-z", A.redo], ["escape", A.escape]])
+    for (const ctx of ["Spec01OutlineEdit", "Spec01OutlineEmpty"]) expect(OUTLINE_KEYS).toContainEqual({ keystroke, action, context: ctx + " > Input" });
+  const { tab, click, type, press, editor } = await openTab();
+  await click("outline-tail");
+  const id = tab.editing;
+  expect(editor()._a.key_context).toBe("Spec01OutlineEmpty");
+  await type("x");
+  expect(editor()._a.key_context).toBe("Spec01OutlineEdit");                 // a line with text: Backspace is the field's own
+  await type("");
+  expect(editor()._a.key_context).toBe("Spec01OutlineEmpty");
+  await press(A.drop);
+  expect([tab.find(id), tab.editing, tab.editInput.value(), tab.editInput.selected_range(), tab.editInput.focused]).toEqual([null, "b", "child", { start: 5, end: 5 }, true]);
+  expect(state.nodes.map((n) => n.id)).toEqual(["a", "b"]);
+  // The key context a frame behind the text: the key deletes one letter, as the field would.
+  await press(A.drop);
+  expect([tab.find("b").text, tab.editInput.value(), tab.editInput.selected_range()]).toEqual(["chil", "chil", { start: 4, end: 4 }]);
+  // A blank line with children never goes this way.
+  await click("otext-a");
+  await type("");
+  await press(A.drop);
+  expect([tab.editing, shape(tab.nodes)]).toEqual(["a", "a:0 b:1"]);
+  // The first line goes: the caret to the start of the one below.
+  reset(); fakeServe().nodes = [node("e", 0, ""), node("f", 0, "next")];
+  const first = await openTab();
+  await first.click("otext-e");
+  await first.press(A.drop);
+  expect([first.tab.editing, first.tab.editInput.selected_range(), shape(first.tab.nodes)]).toEqual(["f", { start: 0, end: 0 }, "f:0"]);
+});
+
+test("Up and Down walk the lines that can be written (sent ones skipped), text kept, caret at the same offset where it fits", async () => {
+  reset(); Object.assign(INK, SKINS["linear-light"]);
+  const state = fakeServe();
+  state.nodes = [node("a", 0, "first"), node("s", 0, "sent", { promoted: sentMark }), node("b", 0, "second line"), node("c", 0, "x")];
+  const { tab, click, type, press } = await openTab();
+  await click("otext-b");
+  await type("second line!", 3);
+  await press(A.up);
+  expect([tab.editing, tab.editInput.value(), tab.editInput.selected_range(), tab.find("b").text]).toEqual(["a", "first", { start: 3, end: 3 }, "second line!"]);
+  await press(A.down);
+  expect([tab.editing, tab.editInput.selected_range()]).toEqual(["b", { start: 3, end: 3 }]);
+  await press(A.down);
+  expect([tab.editing, tab.editInput.selected_range()]).toEqual(["c", { start: 1, end: 1 }]);
+  await press(A.down);
+  expect(tab.editing).toBe("c");
+  await press(A.up); await press(A.up); await press(A.up);
+  expect(tab.editing).toBe("a");
+  // Alt+Up / Alt+Down carry the line (and its subtree) past a sibling; the caret stays with it.
+  await click("otext-c");
+  await press(A.moveUp);
+  expect([shape(tab.nodes), tab.editing]).toEqual(["a:0 s:0 c:0 b:0", "c"]);
+  await press(A.moveDown);
+  expect(shape(state.nodes)).toBe("a:0 s:0 b:0 c:0");
+});
+
+test("Cmd+Z / Cmd+Shift+Z: a burst of typing is one step, the caret comes back with the outline, and each step saves", async () => {
+  reset(); Object.assign(INK, SKINS["linear-light"]);
+  const state = fakeServe();
+  const { tab, click, type, press } = await openTab();
+  await click("otext-a");
+  await type("firs"); await type("fir");
+  await press("enter");
+  const fresh = tab.editing;
+  expect(tab.nodes.map((n) => n.text)).toEqual(["fir", "", "child"]);
+  await press(A.undo);
+  expect([tab.nodes.map((n) => n.text), tab.editing, tab.editInput.value(), tab.editInput.selected_range()]).toEqual([["fir", "child"], "a", "fir", { start: 3, end: 3 }]);
+  expect(state.nodes.map((n) => n.text)).toEqual(["fir", "child"]);
+  await press(A.undo);
+  expect([tab.nodes.map((n) => n.text), tab.editing, tab.editInput.value()]).toEqual([["first", "child"], "a", "first"]);
+  await press(A.undo);                                                       // nothing further back
+  expect(tab.nodes.map((n) => n.text)).toEqual(["first", "child"]);
+  await press(A.redo); await press(A.redo);
+  expect([tab.nodes.map((n) => n.text), tab.editing]).toEqual([["fir", "", "child"], fresh]);
+  expect(state.nodes.map((n) => n.text)).toEqual(["fir", "", "child"]);
+  // A new edit drops the redo.
+  await type("new");
+  await press(A.redo);
+  expect(tab.nodes.map((n) => n.text)).toEqual(["fir", "new", "child"]);
+});
+
+test("an empty outline is one placeholder line: a click makes it a real line with the caret in it; read-only says so instead", async () => {
+  reset(); Object.assign(INK, SKINS["linear-light"]);
+  const state = fakeServe();
+  state.nodes = [];
+  const { tab, click, type, pause, editor } = await openTab();
+  const body = tab.body();
+  expect(textOf(byId(body, "outline-new"))).toBe("Write a note…");
+  expect(textOf(body)).not.toContain("No ideas yet");
+  await click("outline-new");
+  const id = tab.editing;
+  expect([tab.nodes.length, tab.editInput.focused, editor()._a.key_context, byId(tab.body(), "outline-new")]).toEqual([1, true, "Spec01OutlineEmpty", null]);
+  await type("hello");
+  await pause();
+  expect(state.nodes.map((n) => [n.id, n.text, n.depth])).toEqual([[id, "hello", 0]]);
+  // A click on the empty end below a blank last line goes to it rather than stacking another.
+  await type("");
+  await click("outline-tail");
+  expect([tab.nodes.length, tab.editing]).toEqual([1, id]);
+  reset(); fakeServe({ up: false }).nodes = [];
+  const ro = await openTab();
+  const roBody = ro.tab.body();
+  expect([byId(roBody, "outline-new"), textOf(byId(roBody, "outline-list"))]).toEqual([null, "No ideas yet"]);
+  expect(byId(roBody, "outline-tail")._h.on_click).toBeUndefined();
+});
+
+test("a list ending on a sent or written line keeps a placeholder below it: a click there, or on the empty end, adds one blank line", async () => {
+  reset(); Object.assign(INK, SKINS["linear-light"]);
+  const state = fakeServe();
+  state.nodes = [node("s", 0, "sent", { promoted: sentMark }), node("t", 0, "sent too", { promoted: sentMark })];
+  const { tab, click, press } = await openTab();
+  expect(textOf(byId(tab.body(), "outline-new"))).toBe("Write a note…");
+  await click("outline-new");
+  const id = tab.editing;
+  expect([shape(tab.nodes), tab.editInput.focused, byId(tab.body(), "outline-new")]).toEqual(["s:0 t:0 " + id + ":0", true, null]);
+  expect(shape(state.nodes)).toBe("s:0 t:0 " + id + ":0");
+  await press(A.escape);
+  await click("outline-tail");
+  expect([tab.nodes.length, tab.editing]).toEqual([3, id]);
+  // A nested blank last line is that line too.
+  reset(); fakeServe().nodes = [node("a", 0, "parent"), node("e", 1, "")];
+  const nested = await openTab();
+  expect(byId(nested.tab.body(), "outline-new")).toBeNull();
+  await nested.click("outline-tail");
+  expect([nested.tab.nodes.length, nested.tab.editing]).toEqual([2, "e"]);
+  reset(); fakeServe();
+  const written = await openTab();
+  expect(byId(written.tab.body(), "outline-new")).not.toBeNull();
+});
+
+test("a click on a sent line's text, or its + button, writes on a new line right below it", async () => {
+  reset(); Object.assign(INK, SKINS["linear-light"]);
+  const state = fakeServe();
+  const sent = node("s", 0, "sent", { promoted: sentMark }), later = node("t", 0, "sent too", { promoted: sentMark });
+  state.nodes = [sent, later];
+  const { tab, click, type, press } = await openTab();
+  await click("otext-s");
+  const id = tab.editing;
+  expect([shape(tab.nodes), tab.editInput.value(), tab.editInput.focused]).toEqual(["s:0 " + id + ":0 t:0", "", true]);
+  await press(A.escape);
+  tab.hover = "s";
+  await click("oadd-s");
+  expect([tab.nodes.length, tab.editing]).toEqual([3, id]);
+  await type("between");
+  await press(A.escape);
+  expect(state.nodes.map((n) => n.text)).toEqual(["sent", "between", "sent too"]);
+  tab.hover = "t";
+  await click("oadd-t");
+  expect(shape(state.nodes)).toBe("s:0 " + id + ":0 t:0 " + tab.editing + ":0");
+  expect([tab.find("s"), tab.find("t")]).toEqual([sent, later]);
+  reset(); fakeServe({ up: false }).nodes = [sent];
+  const ro = await openTab();
+  ro.tab.hover = "s";
+  const body = ro.tab.body();
+  expect([byId(body, "oadd-s"), byId(body, "otext-s")._h.on_click]).toEqual([null, undefined]);
 });
 
 test("Send now strikes the item only from the server's answer; a failed send leaves no strikethrough and says why", async () => {
@@ -275,7 +589,6 @@ test("Send now strikes the item only from the server's answer; a failed send lea
   expect(tab.send).toBeNull();
   const body = tab.body(), text = byId(body, "otext-b");
   expect("line_through" in text._a).toBe(true);
-  expect(text._h.on_click).toBeUndefined();
   expect(textOf(byId(body, "osent-b"))).toBe("Sent · web");
   tab.hover = "b";
   const hot = tab.body();
@@ -300,15 +613,17 @@ test("Queue for idle shows a Queued pill with a one-click cancel, and the count 
   expect(tab.queued()).toBe(0);
 });
 
-test("hoist: a bullet focuses its subtree, the breadcrumb jumps back, capture lands under the root", async () => {
+test("hoist: a bullet focuses its subtree, the breadcrumb jumps back, a click on the empty end writes under the root", async () => {
   reset(); Object.assign(INK, SKINS["linear-light"]);
   const state = fakeServe();
-  const { tab, cx, click } = await openTab();
+  const { tab, click, type, press } = await openTab();
   await click("obullet-a");
   expect(tab.root).toBe("a");
   expect(byId(tab.body(), "orow-a")).toBeNull();
   expect(textOf(byId(tab.body(), "outline-crumbs"))).toBe("Outline › first");
-  tab.addInput.set_value("under a"); tab.addInput._h.submit({}, cx); await cx.settle();
+  await click("outline-tail");
+  await type("under a");
+  await press(A.escape);
   expect(shape(state.nodes).split(" ").slice(0, 2)).toEqual(["a:0", "b:1"]);
   expect(state.nodes.at(-1)).toMatchObject({ text: "under a", depth: 1 });
   await click("crumb-top");
@@ -326,7 +641,7 @@ test("one outline per workspace: a switch keeps the line being written in the ou
   expect(tab.follow(cx)).toBe(false);                                   // nothing to switch
   // Half-way through a line in loomr, the scope moves to beta.
   await click("otext-a");
-  tab.editInput.set_value("first, finished in time");
+  tab.editInput.set_value("first, finished in time");        // typed; its change event not yet in
   tab.hover = "b";
   h.repo = "beta";
   expect(tab.follow(cx)).toBe(true);
@@ -339,7 +654,9 @@ test("one outline per workspace: a switch keeps the line being written in the ou
   expect(textOf(byId(tab.body(), "outline-repo"))).toBe("Outline · beta");
   expect(byId(tab.body(), "otext-a")).toBeNull();
   // An edit here saves to beta alone; Send points at beta first, loomr still a choice.
-  tab.addInput.set_value("beta idea"); tab.addInput._h.submit({}, cx); await cx.settle();
+  await click("outline-tail");
+  tab.editInput.set_value("beta idea"); tab.editInput._h.change({}, cx);
+  await click("obullet-x"); await click("crumb-top");          // leaving the line saves it
   expect([state.savedTo.at(-1), state.outlines.beta.map((n) => n.text), state.outlines.loomr.map((n) => n.text)]).toEqual(["beta", ["beta's own", "beta idea"], ["first, finished in time", "child"]]);
   tab.hover = "x";
   await click("osendkey-x");
@@ -372,10 +689,9 @@ test("a save still on its way when the tab switches lands in the outline it came
   let letGo = null;
   fake.exec = (cmd, args) => (cmd === "curl" && args.at(-1).endsWith("/api/outline/save") && !letGo ? new Promise((r) => (letGo = () => r(serveExec(cmd, args)))) : serveExec(cmd, args));
   const h = host();
-  const cx = { ...fakeCx(), stop_propagation() {} }, tab = new OutlineTab(h, cx);
-  await cx.settle();
-  tab.addInput.set_value("late"); tab.addInput._h.submit({}, cx);
-  await new Promise((r) => setTimeout(r, 0));
+  const { tab, cx, click, type } = await openTab(h);
+  await click("outline-tail");                                 // the blank line's save is held
+  await type("late");
   h.workspaceRepo = () => "beta";
   tab.follow(cx);
   await new Promise((r) => setTimeout(r, 0));
@@ -530,6 +846,7 @@ test.skipIf(!herdrApp)("herdr-app check materializes the Outline tab across the 
 import { View } from "gpui-kit";
 import { v_flex } from "gpui-base";
 import Spec01Panel from "./panel/main.js";
+import { OUTLINE_KEYS } from "./panel/outline-tab.js";
 import { INK } from "./panel/kit/tokens.js";
 import { SKINS, inkOf } from "./panel/kit/skins.js";
 import { skin } from "./skin.js";
@@ -558,18 +875,27 @@ export default class Harness extends View {
     Object.assign(this.panel, { loaded: true, threads, repo: "loomr", tab: "outline" });
     this.panel.outliner.follow(cx);
     Object.assign(this.panel.outliner, { nodes, via: "serve", hover: "b", send: { id: "b", repo: "loomr", withParents: true, busy: null, error: "No live Lead for loomr" } });
+    // The keymap takes every outline chord (bind_keys validates the whole list or installs none of it).
+    const bound = cx.bind_keys(OUTLINE_KEYS);
+    if (bound !== OUTLINE_KEYS.length) throw new Error("outline keys bound: " + bound + " of " + OUTLINE_KEYS.length);
+    this.panel.outliner.editInput.set_value("Ship the desktop Outline tab");
   }
   render() {
     const out = v_flex(), o = this.panel.outliner;
     for (const s of [inkOf(flock, "linear-light", fbLight), inkOf(flock, "linear-light", fbDark), SKINS["linear-light"], SKINS["linear-dark"], SKINS.spec01].slice(skin, skin + 1)) {
       Object.assign(INK, s);
-      o.root = null; o.saveError = null; o.via = "serve";
+      // A line being written (its field and key context) beside the Send drawer, then hoisted, read-only, unsaved, empty.
+      o.root = null; o.saveError = null; o.via = "serve"; o.editing = "a";
       out.child(this.panel.body(Date.now(), threads));
-      o.root = "a"; o.hover = "d";
+      o.editing = null; o.root = "a"; o.hover = "d";
       out.child(this.panel.body(Date.now(), threads));
       o.root = null; o.via = "cli"; o.hover = "c";
       out.child(this.panel.body(Date.now(), threads));
       o.via = "serve"; o.saveError = "Not saved · loomr serve is not reachable"; o.hover = "b";
+      const send = o.send;
+      o.nodes = []; o.send = null;
+      out.child(this.panel.body(Date.now(), threads));
+      o.nodes = nodes; o.send = send;
     }
     return out;
   }

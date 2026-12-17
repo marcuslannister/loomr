@@ -1,4 +1,5 @@
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { homedir } from "node:os";
 import { realpathSync, statSync, watch } from "node:fs";
 import { readEvents, feedStamp, foldThreads, withStatus, sortThreads, liveCandidates, liveTerminals, fullBody, relTime, run, DEFAULT_FILE } from "./feed.js";
 import { makeRuntime, runtimeOf, spawnExec } from "./runtime.js";
@@ -6,6 +7,8 @@ import { flushNotifyQueue, recordRawSend, writeServePid, clearServePid } from ".
 import { chatHub, REPO_RE } from "./chat.js";
 import { guardedTerminals } from "./guard.js";
 import { terminalRepos, listLiveOrchestrators, readOrchFeed, sendToOrch, sendCode, renameOrch, readOrchCard, answerOrch, approveOrch, modfeedBin, ORCH_TERMINAL_RE, FEED_LIMIT, PicRegistry, attachPics, helperCommands, readPicture, saveUpload, pasteFile, typeOfPath, IMAGE_TYPES, UPLOAD_MAX } from "./orch-bridge.js";
+import { scanSkills } from "./skills.js";
+import { runReconcileTick, autoStatus } from "./reconciler.js";
 import { outlineView, saveOutline, promoteOutlineNode, flushOutlineQueue, OUTLINE_FLUSH_MS } from "./outline.js";
 import { firstLine } from "../mods/spec01-panel/panel.js";
 import PAGE from "../web/dist/index.html" with { type: "text" };
@@ -154,6 +157,30 @@ const sse = (chat, repo) => {
   }), { headers: { "content-type": "text/event-stream", "cache-control": "no-store" } });
 };
 
+// GET /api/skills?repo=: what "/" completes in the web Chat: the built-in commands plus the local Skills of the repo's
+// checkout (a live terminal's cwd, the lead's first; else ~/<repo>; else user Skills only). A Skill named like a command
+// takes its place.
+export const SKILLS_TTL_MS = 15_000;
+export const BUILTIN_COMMANDS = Object.entries({
+  boost: "Spend more effort on this task",
+  browser: "Drive a browser for this task",
+  clear: "Clear the conversation and start fresh",
+  compact: "Summarize the conversation to free context",
+  goal: "Set a goal to work toward until it is met",
+  "grill-me": "Question a plan until it holds up",
+  learn: "Save a lesson from this session",
+  plan: "Plan before making changes",
+  schedule: "Run a task on a schedule",
+}).map(([name, description]) => ({ name, description, source: "builtin" }));
+
+const isDir = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
+
+export function listSkills({ cwd, home }) {
+  const all = new Map(BUILTIN_COMMANDS.map((s) => [s.name, s]));
+  for (const s of scanSkills({ cwd, home })) all.set(s.name, { ...s, description: s.description || (all.get(s.name)?.description ?? "") });
+  return [...all.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
 // GET /api/state/stream: SSE that says when /api/state has something new, as `data: {"etag"}` (null: the read failed), once on
 // connect and then only when the etag changed. The page answers with a conditional GET, so the state has one reader and one
 // contract, and a burst of writes costs a slow phone one body, not one per write. A check runs on a change of the feed file
@@ -288,6 +315,25 @@ export function handler({ env = process.env, exec, chat, modfeedTimeoutMs, state
     return flight;
   };
 
+  const skillLists = new Map();
+  const skillsOf = async (repo) => {
+    const hit = skillLists.get(repo);
+    if (hit && Date.now() - hit.at < SKILLS_TTL_MS) return hit.skills;
+    const home = env.HOME || homedir();
+    let cwd = null;
+    if (repo) {
+      const [events, hc] = await Promise.all([readEvents(file), getHc()]);
+      const here = mapTerminals(hc.list, terminalRepos({ file, threads: foldThreads(events), terminals: hc.list }))
+        .filter((t) => t.repo === repo && t.cwd && isDir(t.cwd))
+        .sort((a, b) => Number(Boolean(a.parent || a.thread)) - Number(Boolean(b.parent || b.thread)));
+      cwd = here[0]?.cwd ?? (isDir(join(home, repo)) ? join(home, repo) : null);
+    }
+    const skills = listSkills({ cwd, home });
+    if (skillLists.size >= 32) skillLists.clear();
+    skillLists.set(repo, { at: Date.now(), skills });
+    return skills;
+  };
+
   const answer = async (req) => {
     const url = new URL(req.url), path = url.pathname;
     if (!hostOk(req.headers.get("host"))) return bad(403, "host not allowed");
@@ -300,6 +346,17 @@ export function handler({ env = process.env, exec, chat, modfeedTimeoutMs, state
         return new Response(`${hit.prefix},"now":${JSON.stringify(new Date().toISOString())}}`, { headers: { "content-type": "application/json", "cache-control": "no-store", etag: hit.etag } });
       }
       if (req.method === "GET" && path === "/api/state/stream") return states.response();
+      if (req.method === "GET" && path === "/api/skills") {
+        const repo = url.searchParams.get("repo") ?? "";
+        if (repo && !REPO_RE.test(repo)) return bad(400, "repo must match " + REPO_RE.source);
+        return json({ ok: true, skills: await skillsOf(repo) }, 200, { "cache-control": "no-store" });
+      }
+      // Autonomous delivery as loomr auto status has it: one row per repo with an unfinished goal, or the one asked for.
+      if (req.method === "GET" && path === "/api/auto/status") {
+        const repo = url.searchParams.get("repo") || null;
+        if (repo && !REPO_RE.test(repo)) return bad(400, "repo must match " + REPO_RE.source);
+        return json({ ok: true, repos: await autoStatus({ file, repo, env, exec: runExec }) }, 200, { "cache-control": "no-store" });
+      }
       if (req.method === "GET" && path === "/api/body") {
         const id = url.searchParams.get("id");
         if (!id) return bad(400, "body needs ?id=<event_id>");
@@ -470,9 +527,10 @@ export function handler({ env = process.env, exec, chat, modfeedTimeoutMs, state
   return Object.assign(answer, { close: states.close });
 }
 
-export const NOTIFY_FLUSH_MS = 2000;
-// outlineFlushMs: how often the outline idle pull runs (0: never), one run at a time.
-export const serve = ({ host = "127.0.0.1", port = 4200, env = process.env, exec, chat, nudgeEveryMs = NUDGE_EVERY_MS, nudge = nudgeIdle, notifyFlushMs = NOTIFY_FLUSH_MS, flush = flushNotifyQueue, outlineFlushMs = OUTLINE_FLUSH_MS, outlineFlush = flushOutlineQueue, stateTickMs } = {}) => {
+export const NOTIFY_FLUSH_MS = 2000, AUTO_TICK_MS = 10_000;
+// outlineFlushMs: how often the outline idle pull runs (0: never), one run at a time. autoTickMs: the same for the
+// autonomous goals (cli/reconciler.js), one step per repo and tick.
+export const serve = ({ host = "127.0.0.1", port = 4200, env = process.env, exec, chat, nudgeEveryMs = NUDGE_EVERY_MS, nudge = nudgeIdle, notifyFlushMs = NOTIFY_FLUSH_MS, flush = flushNotifyQueue, outlineFlushMs = OUTLINE_FLUSH_MS, outlineFlush = flushOutlineQueue, autoTickMs = AUTO_TICK_MS, autoTick = runReconcileTick, stateTickMs } = {}) => {
   const file = env.FEED_FILE || DEFAULT_FILE;
   chat ??= defaultChat(file, env, exec);
   const watch = () => readEvents(file).then(chat.watch, () => {}), nudgedMap = new Map();
@@ -490,6 +548,12 @@ export const serve = ({ host = "127.0.0.1", port = 4200, env = process.env, exec
   };
   if (notifyFlushMs > 0) every(notifyFlushMs, () => flush({ file, env, exec, now: Date.now() }));
   if (outlineFlushMs > 0) every(outlineFlushMs, () => outlineFlush({ file, env, exec, now: Date.now() }));
+  // A failure goes to the log once, not every tick, until it changes or a tick succeeds.
+  let autoError = null;
+  if (autoTickMs > 0) every(autoTickMs, async () => {
+    try { await autoTick({ file, env, exec }); autoError = null; }
+    catch (e) { const why = String(e?.message ?? e); if (why !== autoError) console.error("loomr auto: " + why); autoError = why; }
+  });
   for (const t of timers) t.unref?.();
   const handle = handler({ env, exec, chat, stateTickMs }), server = Bun.serve({ hostname: host, port, idleTimeout: 0, fetch: handle }), stop = server.stop.bind(server);
   try { writeServePid(file); } catch {}

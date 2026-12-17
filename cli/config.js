@@ -1,7 +1,7 @@
 // Which agent CLI and model the lead and the workers run. Highest first: flags, environment, the config file, then the
 // first agent CLI on PATH. Only lead, post|dispatch --launch, decide and config read the file, so a broken one stops
 // nothing else. The optional decision model (decision.*, cli/decide.js) is read loosely: whatever is wrong with it turns
-// it off, never the lead or a launch.
+// it off, never the lead or a launch. The "auto" section (autonomous delivery) is read by loomr auto alone.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { Exit } from "./feed.js";
@@ -70,11 +70,42 @@ export function checkModel({ agent, model, modelFrom }) {
   if (no) bad(no + (modelFrom && modelFrom !== "--model" ? ` (model set by ${modelFrom})` : ""));
 }
 
+// The file's "auto" section: {wip, l0, l1}. wip: how many goals of one repo run at once. l0, l1: what a goal of that tier
+// launches, one attempt per entry, each {agent, model} or "agent:model" ("claude:opus", "agy"). L2 never launches.
+export const AUTO_DEFAULTS = { wip: 2, l0: [{ agent: "claude", model: "opus" }], l1: [{ agent: "claude", model: "opus" }, { agent: "agy", model: null }] };
+export function autoSettings(data, path = "file") {
+  const auto = data?.auto ?? {}, no = (m) => bad(`config ${path}: ${m}`);
+  if (!isObj(auto)) no('auto must be an object like {"wip": 2, "l0": ["claude:opus"], "l1": ["claude:opus", "agy"]}');
+  const wip = auto.wip ?? AUTO_DEFAULTS.wip;
+  if (!Number.isInteger(wip) || wip < 1) no("auto.wip must be a positive integer");
+  const portfolio = (key) => {
+    const list = auto[key] ?? AUTO_DEFAULTS[key];
+    if (!Array.isArray(list) || !list.length) no(`auto.${key} must be a non-empty array like ["claude:opus", "agy"]`);
+    return list.map((x) => {
+      const at = typeof x === "string" ? x.indexOf(":") : -1;
+      const { agent, model } = typeof x === "string" ? { agent: at < 0 ? x : x.slice(0, at), model: at < 0 ? null : x.slice(at + 1) } : isObj(x) ? x : {};
+      if (!AGENTS.includes(agent)) no(`auto.${key}: the agent must be ${AGENTS.join("|")}, got ${JSON.stringify(x)}`);
+      if (model && typeof model !== "string") no(`auto.${key}: the model must be a string, got ${JSON.stringify(x)}`);
+      if (agent === "claude" && !model) no(`auto.${key}: claude needs a model, e.g. "claude:opus"`);
+      const mismatch = modelMismatch(agent, model);
+      if (mismatch) no(`auto.${key}: ${mismatch.split(" — ")[0]}`);
+      return { agent, model: model || null };
+    });
+  };
+  return { wip, l0: portfolio("l0"), l1: portfolio("l1") };
+}
+export const readAutoSettings = (env) => autoSettings(readConfig(configPath(env)), configPath(env));
+// For loomr config: null when the file has no auto section, and a problem instead of an error.
+function autoView(config, path) {
+  if (config.auto == null) return null;
+  try { return { ...autoSettings(config, path), problem: null }; } catch (e) { return { problem: e.message }; }
+}
+
 export function configView(env) {
   const path = configPath(env), config = readConfig(path);
   const roles = Object.keys(ROLES).map((role) => { const r = resolveAgent(role, { env, config }); return [role, { ...r, problem: AGENTS.includes(r.agent) ? modelMismatch(r.agent, r.model) : `unknown agent "${r.agent}": pick ${AGENTS.join("|")}` }]; });
   const view = Object.fromEntries(roles);
-  return { ...view, decision: decisionView(env, config, path, view.worker.agent), path, installed: onPath(env) };
+  return { ...view, decision: decisionView(env, config, path, view.worker.agent), auto: autoView(config, path), path, installed: onPath(env) };
 }
 // What --launch routing would do. routes: both tiers set and the provider active; problems: what keeps it from routing.
 function decisionView(env, config, path, workerAgent) {
@@ -84,13 +115,15 @@ function decisionView(env, config, path, workerAgent) {
     ...[light_model, heavy_model].map((m) => modelMismatch(workerAgent, m)).filter(Boolean).map((p) => "routing skips it: " + p)];
   return { provider, from, active, keyEnv, light_model, heavy_model, routes: active && Boolean(light_model && heavy_model), problems };
 }
-// The decision line shows only once something about it is set: without one, nothing changes.
+const launchName = ({ agent, model }) => agent + (model ? ":" + model : "");
+// The decision and auto lines show only once something about them is set: without one, nothing changes.
 export function formatConfig(view) {
   const line = (role, r) => `${role.padEnd(7)}${r.agent} (${r.agentFrom}) · model ${r.model ? `${r.model} (${r.modelFrom})` : role === "worker" && r.agent === "claude" ? "unset: claude workers need --model or worker.model" : `${r.agent}'s own default`}\n` + (r.problem ? `  ! ${r.problem}\n` : "");
   const d = view.decision, tiers = `light ${d.light_model ?? "unset"} · heavy ${d.heavy_model ?? "unset"}`;
   const decision = !d.provider && !d.light_model && !d.heavy_model ? ""
     : `decision ${d.provider ? `${d.provider} (${d.from})` : "unset"} · ${d.active ? "on" : "off, the agent decides itself"} · ${tiers}${d.routes ? " · --launch without --model routes by task" : ""}\n` + d.problems.map((p) => `  ! ${p}\n`).join("");
-  return Object.keys(ROLES).map((role) => line(role, view[role])).join("") + decision + `file   ${view.path}\nPATH   ${view.installed.join(", ") || "no agent CLI found"}\n`;
+  const a = view.auto, auto = !a ? "" : a.problem ? `auto   off\n  ! ${a.problem}\n` : `auto   wip ${a.wip} · L0 ${a.l0.map(launchName).join(", ")} · L1 ${a.l1.map(launchName).join(", ")}\n`;
+  return Object.keys(ROLES).map((role) => line(role, view[role])).join("") + decision + auto + `file   ${view.path}\nPATH   ${view.installed.join(", ") || "no agent CLI found"}\n`;
 }
 
 // Writes one key and keeps the rest of the file; "" clears it. A new agent drops the model that was set for the old one.

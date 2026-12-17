@@ -230,6 +230,16 @@ Policy as Code：`ship` 按改动涉及的路径决定过哪道闸，判定用�
 
 路径规则是下限。配置了可选的决策模型时，它只能把 `standard` 升为 `critical`，不能降档。
 
+有界自动推进：用 `--auto` 发布的目标，在 `loomr serve` 运行期间会自己往前走，能走多远由档位决定。
+
+| 档位 | 谁来启动 | 合并什么 |
+| --- | --- | --- |
+| `L0` | Loomr，一个 worker | 它的分支，通过证明后合并 |
+| `L1` | Loomr，多个模型同时跑 | 最先通过证明的分支；其余的取消 |
+| `L2` | 你：它在 Inbox 里等着，只挡住依赖它的目标 | 不会自动合并 |
+
+可信部分刻意做得很小（最小可信计算基，Minimal TCB）：分支能不能合并，只由 `cli/kernel.js` 判定。它只读 git 和目标用 `--owns` 声明的路径，从不采信 worker 的说法；碰到关键路径、超出声明范围的改动或被削弱的测试，一律拒绝。之后的合并走同一道 `ship` 门禁，并且从不 push。worker 提出问题，或连续两次 ship 失败，整个仓库都会停下。
+
 ## 常用命令
 
 这些命令大多由 Lead 和 worker 替你执行。它们就是普通的 CLI 命令，你也可以自己跑。
@@ -242,6 +252,9 @@ Policy as Code：`ship` 按改动涉及的路径决定过哪道闸，判定用�
 | `loomr post --repo <r> --title "..." --launch --model <m>` | 发一条线程，并在独立 worktree 里启动 worker |
 | `loomr reply <T> --kind evidence\|blocked` | 交证据（`--cmd "..." --exit 0 --head <sha>`）或请你决定（`--blocked-kind needs_input\|awaiting_approval --option A --option B`）；`--dead-end "<tried X; failed because Y>"` 记录一条走不通的路（`--kind reply` 不可用） |
 | `loomr verify --repo <r> --head <sha> --cmd "..." --exit 0 --retire` | 记录对该 commit 的一次验收；通过后对应线程变为 `VERIFIED`，`--retire` 再回收它们的终端和 worktree |
+| `loomr post --repo <r> --title "..." --auto --owns <p1,p2>` | 发布一个由 Loomr 自行交付的目标（`--tier L0\|L1\|L2`，默认 `L0`） |
+| `loomr auto status` | 列出自动推进的目标和下一步；`auto tick` 立即执行这一步（加 `--dry-run` 只说明、不执行） |
+| `loomr auto hold\|resume <T>` | 暂停某个目标（`--reason "..."`）或让它继续；`auto pause\|unpause --repo <r>` 对整个仓库生效 |
 | `loomr ratchet <T>` | 对线程做 2-strike 检查，命中时附带 worker 任务说明（`--files <a,b>`、`--repo-dir <d>`） |
 | `loomr outline [read]` | 打印工作区大纲（`--repo <r>`、`--json`） |
 | `loomr outline add <text>\|-` | 追加一条笔记（`--repo <r>`）；`--queue` 标记为等空闲时拉取 |
