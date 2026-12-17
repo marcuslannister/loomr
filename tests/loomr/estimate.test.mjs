@@ -58,8 +58,8 @@ test("lines ending in two spaces or a backslash are hard breaks: each starts a l
   assert.ok(markdownHeight(twoSpaces, W) >= lines.length * LINE, `${markdownHeight(twoSpaces, W)} < ${lines.length * LINE}`);
   const backslash = lines.join("\\\n");
   assert.ok(markdownHeight(backslash, W) >= lines.length * LINE, `${markdownHeight(backslash, W)} < ${lines.length * LINE}`);
-  // A soft break still joins: the same lines without the marks are one wrapped paragraph.
-  assert.ok(markdownHeight(lines.join("\n"), W) < lines.length * LINE);
+  // mdblocks.js draws a soft break as a hard one: the same lines without the marks are as tall.
+  assert.equal(markdownHeight(lines.join("\n"), W), markdownHeight(twoSpaces, W));
 });
 
 test("a CJK reply with inline code and a list is not guessed shorter than drawn (the cut last line)", () => {
@@ -109,12 +109,10 @@ test("an assistant row is its text's guess plus 16", () => {
 // A user bubble's text width at a 760 px column: 78% of the column, less 14 px padding each side.
 const BUBBLE = Math.floor(760 * 0.78) - 28;
 
-test("a paragraph pasted with short source lines is guessed as one joined paragraph", () => {
-  // Markdown joins lines that start no new block (a soft break draws as a space): this draws as one line
-  // (measured in the VM). Counted line by line it was guessed three lines tall.
-  const text = "Line one of a paragraph\nline two joins it\nline three joins it too";
+test("a paragraph with short source lines is guessed a line per source line, as drawn", () => {
+  const text = "Line one of a paragraph\nline two is its own\nline three too";
   const guess = markdownHeight(text, BUBBLE);
-  assert.ok(guess >= LINE && guess < 2 * LINE, `${guess}`);
+  assert.ok(guess >= 3 * LINE && guess < 4 * LINE, `${guess}`);
 });
 
 test("a long pasted message with a list is guessed within one line of its drawn height", () => {
@@ -297,7 +295,7 @@ test("a paragraph over LONG_TEXT is counted on samples: never under the full cou
 });
 
 // 500 chat rows as a long session has them: CJK and English prose, inline code, lists, tables, code boxes, and a
-// pasted log of 20-100 KB every 12 rows or so, as prose (soft-broken lines join into one paragraph) or in a code box.
+// pasted log of 20-100 KB every 12 rows or so, as prose (one paragraph, a line per source line) or in a code box.
 function longChat(n = 500) {
   const rnd = seeded(7), pick = (a) => a[Math.floor(rnd() * a.length)];
   const cjk = ["使用者在地圖外面放開手指時，程式可能收不到結束事件。", "要用 `on_pointer_cancel_out` 這類事件補上，讓拖動一定會停下。",

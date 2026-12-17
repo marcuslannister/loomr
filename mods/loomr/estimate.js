@@ -350,16 +350,13 @@ function countHeight(text, width, spans, k, zoom) {
   // A blank line is a 10 px paragraph gap, but not next to a code box or table: their margin is the gap.
   let gap = 0;
   const box = () => { h -= gap; gap = 0; };
-  // The open paragraph, list item or quote. Markdown joins a line that starts no new block to it (a soft
-  // break draws as a space), so its lines are counted once, joined: counted one by one, a long pasted
-  // message with short source lines came out many lines too tall.
+  // The open line of a paragraph, list item or quote. mdblocks.js draws every newline as a line break, so each source
+  // line wraps by itself.
   let para = null, lastLevel = null;  // lastLevel: the last list item's nesting, while in a list
-  // "**" (bold) is markup, not drawn. The lines a paragraph joins are kept apart (more) and joined once: added to
-  // its text one by one, a pasted log of a thousand lines was copied a thousand times over.
+  // "**" (bold) is markup, not drawn.
   const close = () => {
     if (!para) return;
-    const t = para.more ? para.text + " " + para.more.join(" ") : para.text;
-    p += proseLines(stripBold(t), para.width, para.fs, k) * para.lh + para.extra; para = null;
+    p += proseLines(stripBold(para.text), para.width, para.fs, k) * para.lh + para.extra; para = null;
   };
   // The blocks mdblocks.js draws (blocks.js): code boxes and tables on their own, the rest markdown.
   for (const b of splitBlocks(text)) {
@@ -389,13 +386,10 @@ function countHeight(text, width, spans, k, zoom) {
       prevBlank = true;
       continue;
     }
-    let hard = false;  // the line before ended in a hard break: two or more spaces, or a backslash
     const mdLines = b.text.split("\n");
     scanned += mdLines.length;
     for (const raw of mdLines) {
       const line = raw.indexOf("\t") < 0 ? raw : raw.replace(/\t/g, "    ");
-      const brk = hard;
-      hard = raw.endsWith("  ") || raw.endsWith("\\");
       if (!line.trim()) { close(); if (!prevBlank) { h += 10; gap = 10; } prevBlank = true; continue; }
       prevBlank = false; gap = 0;
       // The first character that is not a space: a line that cannot open a heading, list item, quote or rule is not
@@ -422,9 +416,8 @@ function countHeight(text, width, spans, k, zoom) {
       }
       // A line under a rule-like or setext marker is left as its own line (rare in chat; counted high).
       if ((c0 === 45 || c0 === 42 || c0 === 95 || c0 === 61) && /^\s*([-*_=])(\s*\1){2,}\s*$/.test(line)) { close(); lastLevel = null; p += lh; continue; }
-      // A hard break starts a new line in the same paragraph (no gap); a soft break joins with a space.
-      if (para && brk) { const q = para; close(); para = { ...q, text: line.trim(), more: null, extra: 0 }; continue; }
-      if (para) { (para.more ??= []).push(line.trim()); continue; }
+      // A new line in the same paragraph (no gap). A "•" line keeps its indent.
+      if (para) { const q = para; close(); para = { ...q, text: c0 === 0x2022 ? line.trimEnd() : line.trim(), extra: 0 }; continue; }
       lastLevel = null; para = { text: line, width, fs, lh, extra: 0 };
     }
   }

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { splitBlocks, tableCells } from "../../mods/loomr/mdblocks.js";
+import { splitBlocks, tableCells, codeMarkdown } from "../../mods/loomr/mdblocks.js";
 import { markdownView } from "../../mods/loomr/mdblocks.js";
 import { textOf } from "./stub/ui.mjs";
 import { colWidths, markdownHeight } from "../../mods/loomr/estimate.js";
@@ -146,4 +146,25 @@ test("text view ids stay the same when the message grows a code box (a redraw ke
   const grown = ids("First paragraph.\n\n```\nx\n```\nMore.");
   assert.equal(grown[0], "md-r1-0", "the first text keeps its id when a code box comes after it");
   assert.equal(new Set(grown).size, grown.length, "ids are unique in the message");
+});
+
+// As in the TUI and Web Chat: TextView draws a soft line break as a space, so the view writes each one as a hard break.
+test("every newline of a reply is a line break, and a • line keeps its indent", () => {
+  const T = new Proxy({}, { get: (_t, k) => `#${k}` });
+  const drawn = (text) => nodes(markdownView("r", text, T, 600)).filter((n) => n.tag === "md").map((n) => n._a.text);
+  assert.deepEqual(drawn("🔹 Top point:\n  • first sub point\n\t• second sub point"), ["🔹 Top point:  \n\u2002\u2002• first sub point  \n\u2002\u2002\u2002\u2002• second sub point"]);
+  assert.deepEqual(drawn("😇 how can i resume my last loomr\n👉 How can I resume my last Loomr session? (Missing noun)"), ["😇 how can i resume my last loomr  \n👉 How can I resume my last Loomr session? (Missing noun)"]);
+  assert.deepEqual(drawn("- item\n😇 under it"), ["- item  \n😇 under it"], "a line under a list item too");
+  assert.deepEqual(drawn("Done:\n\n    • four spaces"), ["Done:\n\n\u2002\u2002\u2002\u2002• four spaces"], "4 spaces before a • are not a code block; a blank line stays blank");
+  assert.deepEqual(drawn("a\\\nb\\\\\nc\r\nd"), ["a\\\nb\\\\  \nc  \r\nd"], "a backslash break stays as written, an escaped backslash is text, CRLF");
+  assert.deepEqual(drawn("```\n  • a\nb\n```"), [codeMarkdown("  • a\nb")], "a code box is as it was");
+  assert.deepEqual(drawn("| H |\n|---|\n| v |"), ["H", "v"], "a table is as it was");
+});
+
+test("find marks stay on their words after the added breaks and indents", () => {
+  const T = new Proxy({}, { get: () => "#000000" });
+  const text = "🔹 one\n\t• two words\n  • three";
+  const marks = ["one", "words", "three"].map((w) => ({ start: text.indexOf(w), end: text.indexOf(w) + w.length }));
+  const view = markdownView("r", text, T, 600, 1, null, marks);
+  assert.deepEqual(view._a.marks.map(([a, b]) => view._a.text.slice(a, b)), ["one", "words", "three"]);
 });

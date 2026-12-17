@@ -94,6 +94,35 @@ export function codeMarkdown(text, src = null, base = 0) {
   return out.join("");
 }
 
+// As in the TUI and Web Chat, every newline is a line break; TextView draws a soft one as a space. Two spaces before
+// a newline make it hard and are dropped anywhere else (the end of a list item or a heading), so blocks need not be
+// told apart. A "•" line keeps its indent as en spaces: markdown drops spaces, and reads 4 of them as code.
+// `src` (find marks, from linkedMarkdown): kept in step with the answer.
+export function lineBreaks(md, src = null) {
+  const was = src?.splice(0);
+  const keep = (a, b) => { if (was) for (let i = a; i < b; i++) src.push(was[i]); };
+  const lines = md.split("\n");
+  let pos = 0;
+  return lines.map((raw, n) => {
+    const indent = /^[ \t]*(?=•)/.exec(raw)?.[0] ?? "";
+    let lead = "";
+    for (let i = 0; i < indent.length; i++) {
+      const w = indent[i] === "\t" ? 4 : 1;
+      lead += "\u2002".repeat(w);
+      if (was) for (let j = 0; j < w; j++) src.push(was[pos + i]);
+    }
+    const end = raw.length - (raw.endsWith("\r") ? 1 : 0);
+    const body = raw.slice(indent.length, end);
+    // After a backslash break, spaces would draw the backslash.
+    const soft = /[^ \t\r]/.test(body) && /[^ \t\r]/.test(lines[n + 1] ?? "") && !/(?:^|[^\\])(?:\\\\)*\\$/.test(body);
+    keep(pos + indent.length, pos + end);
+    if (was && soft) src.push(-1, -1);
+    keep(pos + end, Math.min(md.length, pos + raw.length + 1));
+    pos += raw.length + 1;
+    return lead + body + (soft ? "  " : "") + raw.slice(end);
+  }).join("\n");
+}
+
 // Find marks (find.js): a match's colour, and the one shown's. Fixed, like a browser's find, so they read the same
 // in every theme.
 export { MARK, MARK_CURRENT } from "./paper.js";
@@ -193,7 +222,8 @@ export function markdownView(id, text, t, width, k = 1, links = null, marks = nu
   const blocks = splitBlocks(whole);
   const prose = (key, b) => {
     const src = marks ? [] : null;
-    const view = marked(TextView.markdown(key, linkedMarkdown(b.text, links, b.start ?? 0, src)).selectable(true), src, marks);
+    const md = lineBreaks(linkedMarkdown(b.text, links, b.start ?? 0, src), src);
+    const view = marked(TextView.markdown(key, md).selectable(true), src, marks);
     return k === 1 ? view : view.text_size(16 * k);
   };
   if (blocks.length === 1 && blocks[0].k === "md") return prose(`md-${id}-0`, blocks[0]);
