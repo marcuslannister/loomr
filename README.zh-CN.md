@@ -2,6 +2,8 @@
 
 <p align="center"><img src="assets/loomr-logo.svg" width="160" alt="Loomr"></p>
 
+<h2 align="center">Herdr Core 最强 Mod 与 Layout。</h2>
+
 <h3 align="center">别再给编码 Agent 当保姆了。把它们关进操作系统级控制面——单一 Lead、隔离 worker、200 行零依赖验证内核，以及每一份证明的不可变账本。</h3>
 
 <div align="center">

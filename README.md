@@ -2,6 +2,8 @@
 
 <p align="center"><img src="assets/loomr-logo.svg" width="160" alt="Loomr"></p>
 
+<h2 align="center">The best Mod &amp; Layout for Herdr Core.</h2>
+
 <h3 align="center">Stop babysitting coding agents. Put them under an operating-system-grade control plane — one Lead, isolated workers, a 200-line verification kernel, and an immutable ledger of every proof.</h3>
 
 <div align="center">
